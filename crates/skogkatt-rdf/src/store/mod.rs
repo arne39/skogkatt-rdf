@@ -12,6 +12,7 @@
 
 mod batch;
 mod blank;
+mod history;
 mod snapshot;
 mod term;
 mod transaction;
@@ -26,6 +27,7 @@ use crate::vocab::RDF_REIFIES;
 use batch::Batch;
 
 pub use batch::Summary;
+pub use history::{Diff, Revision, Statement};
 pub use snapshot::{QueryResult, Snapshot};
 pub use term::{NodeId, StoredTerm};
 pub use transaction::Transaction;
@@ -101,6 +103,14 @@ pub enum StoreError {
         first: String,
         /// Another one.
         second: String,
+    },
+    /// The object has no revision with this number.
+    #[error("{object} has no revision {number}")]
+    NoRevision {
+        /// The object.
+        object: String,
+        /// The missing number.
+        number: u64,
     },
     /// Only an open revision can be published.
     #[error("{0} has no open revision")]

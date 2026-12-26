@@ -25,6 +25,9 @@ let result = store.snapshot()?.query("SELECT * { ?s ?p ?o }")?;
 - **Revisions:** An object of type `sk:RevisionedObject` has a history. Its first
   change opens a revision, `publish` fixes it. Every triple gets a reifier with
   `sk:validFrom` and, once removed, `sk:validUntil`. `sk:` is `https://w3id.org/skogkatt-rdf#`.
+- **History:** `Snapshot::revisions`, `state` and `diff` read it.
+  `Transaction::revert` gives an object the triples of an old revision, as a
+  change in the open revision. History is never rewritten.
 - **References to a triple:** `Snapshot::reifier` returns the IRI for a current
   triple. Other objects can use it as a value. The store keeps such a reifier even
   if a draft takes the triple back.
@@ -64,12 +67,14 @@ with other services running. Each run needed two rounds.
 25,000 revisioned objects: 225,008 triples, 1,150,040 rows with history, 198 MiB
 on an SSD. Same machine, single runs for writing.
 
-| Write | Time |
+| Operation | Time |
 | --- | ---: |
 | Load everything as first revisions | 9.8 s |
 | Publish all 25,000 revisions | 2.0 s |
 | Change one value | 1 to 4 ms |
 | Publish one revision | 1.3 ms |
+| Compare two revisions of one object | 1.1 ms |
+| Revert one object | 2.4 ms |
 
 A single change took up to 1 s right after loading, while fjall was still writing
 its tables.

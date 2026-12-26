@@ -136,6 +136,16 @@ fn main() {
     timed("publish one", || {
         store.publish(&[object], AUTHOR, None).expect("open");
     });
+    timed("compare two revisions", || {
+        let snapshot = store.snapshot().expect("readable");
+        let diff = snapshot.diff(object, 1, 2).expect("both exist");
+        assert_eq!(diff.added.len(), 1);
+    });
+    timed("revert to the first revision", || {
+        let mut tx = store.transaction(AUTHOR, None).expect("a valid author");
+        tx.revert(object, 1).expect("the revision exists");
+        assert_eq!(tx.commit().expect("the disk has space").added, 1);
+    });
 
     let engine = NativeSparqlEngine::new();
     let snapshot = store.snapshot().expect("the store is readable");

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use purrdf::{DatasetView, GraphMatch, RdfDataset, TermBox, TermValue};
 
 use super::batch::{Batch, Row, Summary, is_history};
+use super::history::StoredRevision;
 use super::term::NodeId;
 use super::{
     INFERRED_PREFIX, MANAGED_PREFIX, REIFIES, REVISIONS_GRAPH, ReadError, StoreError, invalid,
@@ -132,6 +133,83 @@ impl<'a> Transaction<'a> {
             }
         }
         self.load(graph, data)
+    }
+
+    /// Gives `object` the state it had in the revision `number`, which may also
+    /// be 0 for no triples at all.
+    ///
+    /// This is a change like any other: it belongs to the open revision, and
+    /// the history stays. Triples of parts are restored and removed as well,
+    /// except for parts that are revisioned objects themselves by now.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the object has no such revision or the store cannot be read.
+    pub fn revert(&mut self, object: &str, number: u64) -> Result<(), StoreError> {
+        let before = &self.batch.before;
+        let wanted = before.rows_at(object, number)?;
+        let latest = before.revisions(object)?.last().map_or(0, |r| r.number);
+        let current = before.rows_at(object, latest)?;
+
+        let object = self.batch.find(&iri(object))?;
+        let type_and_class = (
+            self.batch.find(&iri(vocab::RDF_TYPE))?,
+            self.batch.find(&iri(vocab::REVISIONED_OBJECT))?,
+        );
+        let mut subjects = BTreeSet::new();
+        for subject in wanted.iter().chain(&current).map(|row| row.s) {
+            let independent = match type_and_class {
+                (Some(p), Some(o)) if Some(subject) != object => {
+                    !self.data_rows(subject, Some((p, o)))?.is_empty()
+                }
+                _ => false,
+            };
+            if !independent {
+                subjects.insert(subject);
+            }
+        }
+
+        let mut obsolete: Vec<Row> = self
+            .batch
+            .touched()
+            .filter(|row| subjects.contains(&row.s))
+            .collect();
+        for &subject in &subjects {
+            obsolete.extend(self.data_rows(subject, None)?);
+        }
+        for row in obsolete {
+            self.batch.set(row, false);
+        }
+        for row in wanted {
+            if subjects.contains(&row.s) {
+                self.batch.set(row, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// The stored rows about `subject` in all data graphs, or only those with
+    /// the given predicate and object.
+    fn data_rows(
+        &self,
+        subject: NodeId,
+        value: Option<(NodeId, NodeId)>,
+    ) -> Result<Vec<Row>, StoreError> {
+        let before = &self.batch.before;
+        let revisions = self.batch.find(&iri(REVISIONS_GRAPH))?;
+        let (p, o) = value.unzip();
+        let reifiers = value.is_none().then(|| before.reifier_quads_of(subject));
+        let rows = before
+            .quads_for_pattern(Some(subject), p, o, GraphMatch::Any)
+            .chain(reifiers.into_iter().flatten())
+            .filter(|quad| {
+                quad.g
+                    .is_some_and(|g| Some(g) != revisions && !before.is_inferred(g))
+            })
+            .map(|quad| before.stored_row(quad))
+            .collect::<Result<_, _>>()?;
+        before.check()?;
+        Ok(rows)
     }
 
     /// Writes all changes and their history to disk and makes them visible.
@@ -375,7 +453,7 @@ impl<'v, 'a> View<'v, 'a> {
                     .g
                     .is_some_and(|g| g != self.terms.revisions && !before.is_inferred(g))
                 {
-                    rows.push(self.batch.stored_row(quad)?);
+                    rows.push(self.batch.before.stored_row(quad)?);
                 }
             }
             before.check()?;
@@ -478,12 +556,6 @@ impl<'v, 'a> View<'v, 'a> {
     }
 }
 
-struct Revision {
-    id: NodeId,
-    number: u64,
-    open: bool,
-}
-
 /// Writes revisions and reifiers for one activity.
 struct Writer<'b, 'a> {
     batch: &'b mut Batch<'a>,
@@ -540,69 +612,15 @@ impl<'b, 'a> Writer<'b, 'a> {
         Ok(())
     }
 
-    fn latest_revision(&self, object: NodeId) -> Result<Option<Revision>, StoreError> {
-        let ids = (
-            self.batch.find(&iri(vocab::PROV_SPECIALIZATION_OF))?,
-            self.batch.find(&iri(vocab::REVISION_NUMBER))?,
-            self.batch.find(&iri(vocab::STATUS))?,
-            self.batch.find(&iri(vocab::OPEN))?,
-        );
-        let (Some(specialization), Some(number), Some(status), Some(open)) = ids else {
+    fn latest_revision(&self, object: NodeId) -> Result<Option<StoredRevision>, StoreError> {
+        if self.batch.is_new(object) {
             return Ok(None);
-        };
-        let mut latest: Option<Revision> = None;
-        for id in self.subjects(specialization, object)? {
-            let numbers = self.objects(id, number, self.terms.revisions)?;
-            let number = match numbers
-                .first()
-                .map(|id| self.batch.value(*id))
-                .transpose()?
-            {
-                Some(TermValue::Literal { lexical_form, .. }) => lexical_form.parse().ok(),
-                _ => None,
-            };
-            let number = number.ok_or(ReadError::Corrupt("revision number"))?;
-            if latest.as_ref().is_none_or(|latest| latest.number < number) {
-                let open = self
-                    .objects(id, status, self.terms.revisions)?
-                    .contains(&open);
-                latest = Some(Revision { id, number, open });
-            }
         }
-        Ok(latest)
-    }
-
-    /// The stored subjects in the graph with the revisions.
-    fn subjects(&self, p: NodeId, o: NodeId) -> Result<Vec<NodeId>, StoreError> {
-        if self.batch.is_new(p) || self.batch.is_new(o) || self.batch.is_new(self.terms.revisions) {
-            return Ok(Vec::new());
-        }
-        let before = &self.batch.before;
-        let subjects = before
-            .quads_for_pattern(
-                None,
-                Some(p),
-                Some(o),
-                GraphMatch::Named(self.terms.revisions),
-            )
-            .map(|quad| quad.s)
-            .collect();
-        before.check()?;
-        Ok(subjects)
-    }
-
-    fn objects(&self, s: NodeId, p: NodeId, g: NodeId) -> Result<Vec<NodeId>, StoreError> {
-        let before = &self.batch.before;
-        let objects = before
-            .quads_for_pattern(Some(s), Some(p), None, GraphMatch::Named(g))
-            .map(|quad| quad.o)
-            .collect();
-        before.check()?;
-        Ok(objects)
+        Ok(self.batch.before.revisions_of(object)?.pop())
     }
 
     /// The open revision of `object`, which is created if necessary.
-    fn open_revision(&mut self, object: NodeId) -> Result<Revision, StoreError> {
+    fn open_revision(&mut self, object: NodeId) -> Result<StoredRevision, StoreError> {
         let latest = self.latest_revision(object)?;
         let number = match &latest {
             Some(revision) if revision.open => return Ok(latest.expect("just matched")),
@@ -624,14 +642,14 @@ impl<'b, 'a> Writer<'b, 'a> {
             self.describe(&revision, vocab::PROV_REVISION_OF, &previous)?;
             self.describe(&revision, vocab::PAV_PREVIOUS_VERSION, &previous)?;
         }
-        Ok(Revision {
+        Ok(StoredRevision {
             id: self.batch.intern(&revision)?,
             number,
             open: true,
         })
     }
 
-    fn publish(&mut self, revision: &Revision) -> Result<(), StoreError> {
+    fn publish(&mut self, revision: &StoredRevision) -> Result<(), StoreError> {
         let subject = self.batch.value(revision.id)?;
         let status = iri(vocab::STATUS);
         let open = self
@@ -659,9 +677,20 @@ impl<'b, 'a> Writer<'b, 'a> {
         let mut found = Vec::new();
         for quad in before.reifier_quads_for_target(triple, GraphMatch::Named(row.g)) {
             // Reifiers without a first revision are not from the store.
-            if let [from] = self.objects(quad.s, self.terms.valid_from, row.g)?[..] {
-                let until = self.objects(quad.s, self.terms.valid_until, row.g)?;
-                found.push((self.batch.stored_row(quad)?, from, until.first().copied()));
+            if let [from] = self
+                .batch
+                .before
+                .objects(quad.s, self.terms.valid_from, row.g)?[..]
+            {
+                let until = self
+                    .batch
+                    .before
+                    .objects(quad.s, self.terms.valid_until, row.g)?;
+                found.push((
+                    self.batch.before.stored_row(quad)?,
+                    from,
+                    until.first().copied(),
+                ));
             }
         }
         before.check()?;
@@ -688,7 +717,7 @@ impl<'b, 'a> Writer<'b, 'a> {
         let recorded = before.reifier_quads_for_components([None, None, Some(id)], GraphMatch::Any);
         for quad in direct.chain(recorded) {
             if quad.g.is_some_and(|g| !before.is_inferred(g))
-                && !self.batch.is_removed(&self.batch.stored_row(quad)?)
+                && !self.batch.is_removed(&self.batch.before.stored_row(quad)?)
             {
                 return Ok(true);
             }
@@ -698,7 +727,7 @@ impl<'b, 'a> Writer<'b, 'a> {
     }
 
     /// Records that the triple is not part of `revision` any more.
-    fn end(&mut self, row: Row, revision: &Revision) -> Result<(), StoreError> {
+    fn end(&mut self, row: Row, revision: &StoredRevision) -> Result<(), StoreError> {
         let (reifier, from, _) = self
             .reifiers(row)?
             .into_iter()
@@ -714,7 +743,7 @@ impl<'b, 'a> Writer<'b, 'a> {
                 GraphMatch::Named(row.g),
             );
             let details = details
-                .map(|quad| self.batch.stored_row(quad))
+                .map(|quad| self.batch.before.stored_row(quad))
                 .collect::<Result<Vec<_>, _>>()?;
             self.batch.before.check()?;
             for detail in details {
@@ -730,7 +759,7 @@ impl<'b, 'a> Writer<'b, 'a> {
     }
 
     /// Records that the triple is part of `revision` from now on.
-    fn begin(&mut self, row: Row, revision: &Revision) -> Result<(), StoreError> {
+    fn begin(&mut self, row: Row, revision: &StoredRevision) -> Result<(), StoreError> {
         let ended = self
             .reifiers(row)?
             .into_iter()
@@ -738,7 +767,7 @@ impl<'b, 'a> Writer<'b, 'a> {
         if let Some((reifier, _, _)) = ended {
             // The draft removed it, so taking that back leaves no trace.
             for p in [self.terms.valid_until, self.terms.invalidated_by] {
-                for o in self.objects(reifier.s, p, row.g)? {
+                for o in self.batch.before.objects(reifier.s, p, row.g)? {
                     let detail = Row {
                         s: reifier.s,
                         p,

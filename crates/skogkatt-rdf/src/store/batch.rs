@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, MutexGuard};
 
 use fjall::{OwnedWriteBatch, PersistMode};
-use purrdf::{DatasetView, GraphMatch, QuadIds, RdfDataset, TermBox, TermId, TermRef, TermValue};
+use purrdf::{DatasetView, GraphMatch, RdfDataset, TermBox, TermId, TermRef, TermValue};
 use purrdf_core::dataset_view::TermGuard;
 
 use super::term::{self, NodeId, StoredTerm};
@@ -191,29 +191,10 @@ impl<'a> Batch<'a> {
             .before
             .quads_for_pattern(None, None, None, scope)
             .chain(self.before.reifier_quads_in_graph(scope))
-            .map(|quad| self.stored_row(quad))
+            .map(|quad| self.before.stored_row(quad))
             .collect::<Result<_, _>>()?;
         self.before.check()?;
         Ok(rows)
-    }
-
-    /// The row for a quad of a named graph that `before` returned.
-    pub fn stored_row(&self, quad: QuadIds<NodeId>) -> Result<Row, StoreError> {
-        let target = if quad.p == REIFIES {
-            match self.before.read_term(quad.o)?.term() {
-                TermRef::Triple { s, p, o } => Some([s, p, o]),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        Ok(Row {
-            s: quad.s,
-            p: quad.p,
-            o: quad.o,
-            g: quad.g.ok_or(ReadError::Corrupt("graph of a triple"))?,
-            target,
-        })
     }
 
     /// Whether `row` is stored already.

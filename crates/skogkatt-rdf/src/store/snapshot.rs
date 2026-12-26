@@ -7,13 +7,11 @@ pub use purrdf::sparql::RetainedSparqlResult as QueryResult;
 use purrdf::sparql::{NativeSparqlEngine, QueryOptions};
 use purrdf::{
     DatasetView, FallibleDatasetView, GraphMatch, QuadIds, RdfDataset, RdfDatasetBuilder,
-    RdfStoreCapabilities, SparqlRequest, TermBox, TermId, TermRef, TermValue, ViewOperationStatus,
+    RdfStoreCapabilities, SparqlRequest, TermId, TermRef, TermValue, ViewOperationStatus,
 };
 use purrdf_core::dataset_view::{StatementIndexSupport, TermGuard};
 
 use super::term::{self, NodeId, StoredTerm};
-use crate::vocab::{VALID_FROM, VALID_UNTIL};
-
 use super::{Keyspaces, REIFIES, ReadError, StoreError, invalid};
 
 type Quad = QuadIds<NodeId>;
@@ -88,54 +86,6 @@ impl Snapshot {
         match self.id_of(&TermValue::Iri(iri.to_owned()))? {
             Some(graph) => self.copy(GraphMatch::Named(graph)),
             None => RdfDatasetBuilder::new().freeze().map_err(invalid),
-        }
-    }
-
-    /// The IRI of the reifier that stands for a current triple of a revisioned
-    /// object in `graph`. `None` if the triple is not there or has no history.
-    ///
-    /// Other objects can use it as a value to refer to this triple. It stays
-    /// when the triple is removed and then has `sk:validUntil`.
-    ///
-    /// # Errors
-    ///
-    /// Fails on blank nodes and if the store cannot be read.
-    pub fn reifier(
-        &self,
-        graph: &str,
-        s: &TermValue,
-        p: &TermValue,
-        o: &TermValue,
-    ) -> Result<Option<String>, StoreError> {
-        let iri = |iri: &str| self.id_of(&TermValue::Iri(iri.to_owned()));
-        let triple = TermValue::Triple {
-            s: TermBox::new(s.clone()),
-            p: TermBox::new(p.clone()),
-            o: TermBox::new(o.clone()),
-        };
-        let (Some(graph), Some(triple), Some(from)) =
-            (iri(graph)?, self.id_of(&triple)?, iri(VALID_FROM)?)
-        else {
-            return Ok(None);
-        };
-        let until = iri(VALID_UNTIL)?;
-        let scope = GraphMatch::Named(graph);
-        let has = |s, p| {
-            self.quads_for_pattern(Some(s), Some(p), None, scope)
-                .next()
-                .is_some()
-        };
-        let current = self
-            .reifier_quads_for_target(triple, scope)
-            .map(|quad| quad.s)
-            .find(|&reifier| has(reifier, from) && !until.is_some_and(|p| has(reifier, p)));
-        self.check()?;
-        let Some(current) = current else {
-            return Ok(None);
-        };
-        match self.read_term(current)?.term() {
-            TermRef::Iri(iri) => Ok(Some(iri.to_owned())),
-            _ => Err(ReadError::Corrupt("reifier").into()),
         }
     }
 
