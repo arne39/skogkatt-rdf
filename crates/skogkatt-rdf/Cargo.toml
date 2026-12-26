@@ -1,0 +1,14 @@
+[package]
+name = "skogkatt-rdf"
+description = "Opinionated RDF 1.2 store: object revisions, OWL-RL and SHACL inference, built on purrdf and fjall"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+purrdf.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
