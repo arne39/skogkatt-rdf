@@ -4,21 +4,45 @@ An opinionated RDF 1.2 store for Rust and Python: revisions per object,
 automatic OWL-RL and SHACL inference, HTTP endpoints. Built on
 [purrdf](https://github.com/Blackcat-Informatics/purrdf) and fjall.
 
-**Status:** early. Two parts of `crates/skogkatt-rdf` exist so far:
+**Status:** early. The crate `crates/skogkatt-rdf` can store, query and revise
+data and compute inferences. HTTP endpoints, export and the Python package do
+not exist yet.
 
-- `store`: named graphs on disk, atomic transactions, read-only SPARQL
-- `inference`: full recomputation of the OWL-RL and SHACL graphs
+## How it works
 
-Without `GRAPH`, a query sees all graphs except those starting with
-`urn:inferred:`. Blank nodes are refused, because they have no identity outside
-their document.
+```rust
+let store = Store::open("data")?;
+
+let mut tx = store.transaction("http://example.org/arne", Some("measured"))?;
+tx.load("urn:g:plant", &turtle)?;
+tx.commit()?;
+
+store.publish(&["http://example.org/pump1"], "http://example.org/arne", None)?;
+
+let result = store.snapshot()?.query("SELECT * { ?s ?p ?o }")?;
+```
+
+- **Revisions:** An object of type `sk:RevisionedObject` has a history. Its first
+  change opens a revision, `publish` fixes it. Every triple gets a reifier with
+  `sk:validFrom` and, once removed, `sk:validUntil`. `sk:` is `https://w3id.org/skogkatt-rdf#`.
+- **References to a triple:** `Snapshot::reifier` returns the IRI for a current
+  triple. Other objects can use it as a value. The store keeps such a reifier even
+  if a draft takes the triple back.
+- **Parts:** Declare `ex:hasPart a sk:PartProperty` in any data graph, and changes
+  to the value belong to the revision of the object. A part has exactly one object.
+- **Transactions:** Each one is a `prov:Activity` in the graph `urn:sk:revisions`.
+- **Blank nodes** become IRIs starting with `urn:sk:node:`. They depend on the
+  graph and on everything said about the connected blank nodes. If that changes,
+  so do the IRIs.
+- **Queries:** Without `GRAPH`, a query sees all graphs except those starting with
+  `urn:inferred:`.
 
 ## Development
 
 ```bash
 cargo test --release
 cargo run --release --example inference_scale -- 10000 revisions
-cargo run --release --example store_scale -- 30000
+cargo run --release --example store_scale -- 25000
 ```
 
 Use the release profile for tests as well: purrdf is large, and a second debug
@@ -35,16 +59,28 @@ with other services running. Each run needed two rounds.
 | 10,000 with revisions | 300,008 | 15.3 s | 1.5 GiB |
 | 25,000 with revisions | 750,008 | 39.8 s | 3.2 GiB |
 
-## Cost of queries
+## Cost of writing and querying
 
-900,008 rows (30,000 objects with revisions) in one graph, same machine, median
-of five runs with warm caches. The last column is purrdf's own dataset in
-memory. Loading took 14 s, the store takes 124 MiB on disk.
+25,000 revisioned objects: 225,008 triples, 1,150,040 rows with history, 198 MiB
+on an SSD. Same machine, single runs for writing.
+
+| Write | Time |
+| --- | ---: |
+| Load everything as first revisions | 9.8 s |
+| Publish all 25,000 revisions | 2.0 s |
+| Change one value | 1 to 4 ms |
+| Publish one revision | 1.3 ms |
+
+A single change took up to 1 s right after loading, while fjall was still writing
+its tables.
+
+Queries are the median of five runs with warm caches. The last column is
+purrdf's own dataset in memory.
 
 | Query | Store | In memory |
 | --- | ---: | ---: |
-| One object | 0.15 ms | 0.02 ms |
-| One object at an old revision | 0.55 ms | 0.07 ms |
-| One site with a filter, 40 results | 5.9 ms | 0.7 ms |
-| Average over all pumps | 77 ms | 6 ms |
-| Count all triples | 294 ms | 66 ms |
+| One object | 0.16 ms | 0.02 ms |
+| One object at an old revision | 1.2 ms | 0.12 ms |
+| One site with a filter, 33 results | 6.0 ms | 0.8 ms |
+| Average over all pumps | 69 ms | 6 ms |
+| Count all triples | 576 ms | 90 ms |

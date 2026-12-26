@@ -1,11 +1,12 @@
-//! Measures loading and typical queries against purrdf's dataset in memory.
+//! Measures writing with history, and typical queries compared with purrdf's
+//! dataset in memory. Needs at least 4712 objects.
 //!
 //! `cargo run --release --example store_scale -- <objects> [directory]`
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use purrdf::RdfDatasetBuilder;
+use purrdf::TermValue;
 use purrdf::sparql::{NativeSparqlEngine, QueryOptions};
 use skogkatt_rdf::store::Store;
 
@@ -13,6 +14,7 @@ mod common;
 use common::{PREFIXES, data, parse, peak_memory};
 
 const GRAPH: &str = "urn:g:plant";
+const AUTHOR: &str = "http://example.org/arne";
 
 const QUERIES: [(&str, &str); 6] = [
     ("one object", "SELECT * { ex:o4711 ?p ?o }"),
@@ -64,24 +66,40 @@ fn size_on_disk(path: &Path) -> u64 {
     })
 }
 
+fn timed(name: &str, work: impl FnOnce()) {
+    let start = Instant::now();
+    work();
+    println!("  {name}: {:.2?}", start.elapsed());
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let objects: usize = args
         .next()
         .and_then(|arg| arg.parse().ok())
         .expect("usage: store_scale <objects> [directory]");
-    let parent = args.next().map_or_else(std::env::temp_dir, Into::into);
+    // The system's temporary directory is often in memory.
+    let parent = args.next().unwrap_or_else(|| "bench-data".into());
+    std::fs::create_dir_all(&parent).expect("the directory is writable");
     let dir = tempfile::tempdir_in(parent).expect("the directory is writable");
 
-    let triples = parse(&data(objects, true));
-    println!("objects={objects} rows={}", triples.rdf_row_count());
+    let triples = parse(&data(objects, false));
+    println!("objects={objects} triples={}", triples.rdf_row_count());
 
     let store = Store::open(dir.path()).expect("a new store opens");
-    let start = Instant::now();
-    let mut tx = store.transaction().expect("no other writer");
-    tx.load(GRAPH, &triples).expect("the data is valid");
-    tx.commit().expect("the disk has space");
-    println!("  load={:.2?} peak={}", start.elapsed(), peak_memory());
+    timed("load as first revisions", || {
+        let mut tx = store.transaction(AUTHOR, None).expect("a valid author");
+        tx.load(GRAPH, &triples).expect("the data is valid");
+        tx.commit().expect("the disk has space");
+    });
+    let iris: Vec<_> = (0..objects)
+        .map(|i| format!("http://example.org/o{i}"))
+        .collect();
+    let iris: Vec<_> = iris.iter().map(String::as_str).collect();
+    timed("publish all", || {
+        store.publish(&iris, AUTHOR, None).expect("all are open");
+    });
+    println!("  peak={}", peak_memory());
     // A server stays open long enough for fjall to finish writing its tables.
     std::thread::sleep(Duration::from_secs(5));
     drop(store);
@@ -93,11 +111,36 @@ fn main() {
         size_on_disk(dir.path()) >> 20
     );
 
-    let mut builder = RdfDatasetBuilder::new();
-    builder.push_dataset(&triples).expect("fits in memory");
-    let memory = builder.freeze().expect("valid data");
+    // Single changes, once the store is at rest.
+    let change = |object: &str, old: &str, new: &str| {
+        let value = |text: &str| TermValue::Literal {
+            lexical_form: text.into(),
+            datatype: "http://www.w3.org/2001/XMLSchema#integer".into(),
+            language: None,
+            direction: None,
+        };
+        let (s, p) = (
+            TermValue::Iri(object.into()),
+            TermValue::Iri("http://example.org/power".into()),
+        );
+        let mut tx = store.transaction(AUTHOR, None).expect("a valid author");
+        tx.remove(GRAPH, &s, &p, &value(old)).expect("readable");
+        tx.add(GRAPH, &s, &p, &value(new)).expect("valid");
+        assert_eq!(tx.commit().expect("the disk has space").removed, 1);
+    };
+    let object = iris[4711];
+    timed("change one value, new revision", || {
+        change(object, "211", "1")
+    });
+    timed("change it again", || change(object, "1", "2"));
+    timed("publish one", || {
+        store.publish(&[object], AUTHOR, None).expect("open");
+    });
+
     let engine = NativeSparqlEngine::new();
     let snapshot = store.snapshot().expect("the store is readable");
+    let memory = snapshot.explicit().expect("the store is readable");
+    println!("  rows with history={}", memory.rdf_row_count());
 
     for (name, query) in QUERIES {
         let query = format!("{PREFIXES}{query}");

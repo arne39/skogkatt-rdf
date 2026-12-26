@@ -1,0 +1,393 @@
+//! Writing rows.
+
+use std::collections::HashMap;
+use std::sync::{Arc, MutexGuard};
+
+use fjall::{OwnedWriteBatch, PersistMode};
+use purrdf::{DatasetView, GraphMatch, QuadIds, RdfDataset, TermBox, TermId, TermRef, TermValue};
+use purrdf_core::dataset_view::TermGuard;
+
+use super::term::{self, NodeId, StoredTerm};
+use super::{INFERRED_PREFIX, REIFIES, ReadError, Snapshot, Store, StoreError, blank};
+use crate::vocab;
+
+/// How many triples a commit changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Summary {
+    /// Triples that were not in their graph before.
+    pub added: usize,
+    /// Triples that are no longer in their graph.
+    pub removed: usize,
+}
+
+impl Summary {
+    pub(super) fn of(changes: &[(Row, bool)]) -> Self {
+        let added = changes.iter().filter(|(_, present)| *present).count();
+        Self {
+            added,
+            removed: changes.len() - added,
+        }
+    }
+}
+
+/// Unrecorded changes to rows. [`super::Transaction`] adds the history.
+pub(super) struct Batch<'a> {
+    store: &'a Store,
+    next_id: MutexGuard<'a, u64>,
+    /// The state before the changes.
+    pub before: Snapshot,
+    batch: OwnedWriteBatch,
+    new_ids: HashMap<Arc<[u8]>, NodeId>,
+    /// The new terms, in the order of their ids.
+    new_terms: Vec<Arc<[u8]>>,
+    /// Whether each touched row is present afterwards.
+    rows: HashMap<Row, bool>,
+}
+
+/// One triple in one graph.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct Row {
+    pub s: NodeId,
+    pub p: NodeId,
+    pub o: NodeId,
+    pub g: NodeId,
+    /// The parts of the triple term `o`, if this row binds a reifier.
+    pub target: Option<[NodeId; 3]>,
+}
+
+fn key<const N: usize>(ids: [NodeId; N]) -> Vec<u8> {
+    ids.iter().flat_map(|id| id.0.to_be_bytes()).collect()
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(store: &'a Store, next_id: MutexGuard<'a, u64>, before: Snapshot) -> Self {
+        Self {
+            store,
+            next_id,
+            before,
+            batch: store.db.batch().durability(Some(PersistMode::SyncAll)),
+            new_ids: HashMap::new(),
+            new_terms: Vec::new(),
+            rows: HashMap::new(),
+        }
+    }
+
+    /// Determines whether `row` is present after the commit.
+    pub fn set(&mut self, row: Row, present: bool) {
+        self.rows.insert(row, present);
+    }
+
+    /// All rows touched so far.
+    pub fn touched(&self) -> impl Iterator<Item = Row> + '_ {
+        self.rows.keys().copied()
+    }
+
+    /// Whether the commit makes sure that `row` is absent.
+    pub fn is_removed(&self, row: &Row) -> bool {
+        self.rows.get(row) == Some(&false)
+    }
+
+    /// The row for a triple. Its terms are created if necessary.
+    pub fn row(
+        &mut self,
+        g: NodeId,
+        s: &TermValue,
+        p: &TermValue,
+        o: &TermValue,
+    ) -> Result<Row, StoreError> {
+        check_triple(s, p)?;
+        let (s, p, o_id) = (self.intern(s)?, self.intern(p)?, self.intern(o)?);
+        let target = match o {
+            TermValue::Triple { s, p: tp, o } if p == REIFIES => {
+                Some([self.intern(s)?, self.intern(tp)?, self.intern(o)?])
+            }
+            _ => None,
+        };
+        Ok(Row {
+            s,
+            p,
+            o: o_id,
+            g,
+            target,
+        })
+    }
+
+    /// The row for a triple, or `None` if one of its terms does not exist.
+    pub fn find_row(
+        &self,
+        graph: &str,
+        s: &TermValue,
+        p: &TermValue,
+        o: &TermValue,
+    ) -> Result<Option<Row>, StoreError> {
+        let g = self.find(&TermValue::Iri(graph.to_owned()))?;
+        let ids = (g, self.find(s)?, self.find(p)?, self.find(o)?);
+        let (Some(g), Some(s), Some(p), Some(o_id)) = ids else {
+            return Ok(None);
+        };
+        let target = match o {
+            TermValue::Triple { s, p: tp, o } if p == REIFIES => {
+                match (self.find(s)?, self.find(tp)?, self.find(o)?) {
+                    (Some(s), Some(p), Some(o)) => Some([s, p, o]),
+                    _ => return Ok(None),
+                }
+            }
+            _ => None,
+        };
+        Ok(Some(Row {
+            s,
+            p,
+            o: o_id,
+            g,
+            target,
+        }))
+    }
+
+    /// The rows of the default graph of `data`, for the graph `graph`. Blank
+    /// nodes become IRIs. The mark says whether a row belongs to the history.
+    pub fn read(&mut self, graph: &str, data: &RdfDataset) -> Result<Vec<(Row, bool)>, StoreError> {
+        if data.named_graphs().next().is_some() {
+            return Err(StoreError::Invalid(
+                "expected triples without named graphs".to_owned(),
+            ));
+        }
+        let g = self.intern_graph(graph)?;
+        let iris = blank::iris(data, graph)?;
+        let mut known: Vec<Option<NodeId>> = vec![None; data.term_count()];
+        let mut rows = Vec::with_capacity(data.rdf_row_count());
+        for quad in data
+            .quads()
+            .chain(data.reifier_quads())
+            .chain(data.annotation_quads())
+        {
+            let mut intern = |id: TermId| -> Result<NodeId, StoreError> {
+                if let Some(id) = known[id.index()] {
+                    return Ok(id);
+                }
+                let new = self.intern(&blank::value(data, id, &iris))?;
+                known[id.index()] = Some(new);
+                Ok(new)
+            };
+            let (s, p, o) = (intern(quad.s)?, intern(quad.p)?, intern(quad.o)?);
+            let target = match data.resolve(quad.o) {
+                TermRef::Triple { s, p: tp, o } if p == REIFIES => {
+                    Some([intern(s)?, intern(tp)?, intern(o)?])
+                }
+                _ => None,
+            };
+            let history = match (data.resolve(quad.s), data.resolve(quad.p)) {
+                (TermRef::Iri(s), TermRef::Iri(p)) => is_history(s, p),
+                _ => false,
+            };
+            rows.push((Row { s, p, o, g, target }, history));
+        }
+        Ok(rows)
+    }
+
+    /// All stored rows of a graph.
+    pub fn stored_in(&self, graph: NodeId) -> Result<Vec<Row>, StoreError> {
+        let scope = GraphMatch::Named(graph);
+        let rows = self
+            .before
+            .quads_for_pattern(None, None, None, scope)
+            .chain(self.before.reifier_quads_in_graph(scope))
+            .map(|quad| self.stored_row(quad))
+            .collect::<Result<_, _>>()?;
+        self.before.check()?;
+        Ok(rows)
+    }
+
+    /// The row for a quad of a named graph that `before` returned.
+    pub fn stored_row(&self, quad: QuadIds<NodeId>) -> Result<Row, StoreError> {
+        let target = if quad.p == REIFIES {
+            match self.before.read_term(quad.o)?.term() {
+                TermRef::Triple { s, p, o } => Some([s, p, o]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(Row {
+            s: quad.s,
+            p: quad.p,
+            o: quad.o,
+            g: quad.g.ok_or(ReadError::Corrupt("graph of a triple"))?,
+            target,
+        })
+    }
+
+    /// Whether `row` is stored already.
+    pub fn is_stored(&self, row: &Row) -> Result<bool, StoreError> {
+        let Row { s, p, o, g, target } = *row;
+        if [s, p, o, g].into_iter().any(|id| self.is_new(id)) {
+            return Ok(false);
+        }
+        let k = &self.store.keyspaces;
+        let stored = match target {
+            Some(_) => self.before.contains_key(&k.reifier_rtg, key([s, o, g])),
+            None => self.before.contains_key(&k.spog, key([s, p, o, g])),
+        };
+        Ok(stored?)
+    }
+
+    /// The touched rows that differ from the stored state.
+    pub fn changes(&self) -> Result<Vec<(Row, bool)>, StoreError> {
+        let mut changes = Vec::new();
+        for (row, &present) in &self.rows {
+            if self.is_stored(row)? != present {
+                changes.push((*row, present));
+            }
+        }
+        // The order decides which of several errors is reported.
+        changes.sort_unstable_by_key(|(row, _)| (row.g, row.s, row.p, row.o));
+        Ok(changes)
+    }
+
+    /// Writes all changes to disk and makes them visible.
+    pub fn commit(mut self) -> Result<Summary, StoreError> {
+        let changes = self.changes()?;
+        let k = &self.store.keyspaces;
+        for &(Row { s, p, o, g, target }, present) in &changes {
+            let keys = match target {
+                Some([ts, tp, to]) => vec![
+                    (&k.reifier_rtg, key([s, o, g])),
+                    (&k.reifier_spotrg, key([ts, tp, to, o, s, g])),
+                    (&k.reifier_osptrg, key([to, ts, tp, o, s, g])),
+                ],
+                None => vec![
+                    (&k.spog, key([s, p, o, g])),
+                    (&k.posg, key([p, o, s, g])),
+                    (&k.ospg, key([o, s, p, g])),
+                    (&k.gspo, key([g, s, p, o])),
+                ],
+            };
+            for (index, key) in keys {
+                if present {
+                    self.batch.insert(index, key, []);
+                } else {
+                    self.batch.remove(index, key);
+                }
+            }
+        }
+        let next_id = *self.next_id + self.new_terms.len() as u64;
+        self.batch.insert(&k.meta, "next_id", next_id.to_be_bytes());
+        self.batch.commit()?;
+        *self.next_id = next_id;
+        Ok(Summary::of(&changes))
+    }
+
+    /// Whether this batch created the term.
+    pub fn is_new(&self, id: NodeId) -> bool {
+        id.0 >= *self.next_id
+    }
+
+    /// The value of a term, which may be new.
+    pub fn value(&self, id: NodeId) -> Result<TermValue, StoreError> {
+        let stored = if self.is_new(id) {
+            let index = usize::try_from(id.0 - *self.next_id).unwrap_or(usize::MAX);
+            let bytes = self.new_terms.get(index);
+            StoredTerm::new((&**bytes.ok_or(ReadError::Corrupt("term id"))?).into())?
+        } else {
+            self.before.read_term(id)?
+        };
+        Ok(match stored.term() {
+            TermRef::Iri(iri) => TermValue::Iri(iri.to_owned()),
+            TermRef::Literal {
+                lexical,
+                datatype,
+                language,
+                direction,
+            } => TermValue::Literal {
+                lexical_form: lexical.to_owned(),
+                datatype: self.iri(datatype)?,
+                language: language.map(str::to_owned),
+                direction,
+            },
+            TermRef::Triple { s, p, o } => TermValue::Triple {
+                s: TermBox::new(self.value(s)?),
+                p: TermBox::new(self.value(p)?),
+                o: TermBox::new(self.value(o)?),
+            },
+            TermRef::Blank { .. } => return Err(ReadError::Corrupt("blank node").into()),
+        })
+    }
+
+    /// The text of a term that must be an IRI.
+    pub fn iri(&self, id: NodeId) -> Result<String, StoreError> {
+        match self.value(id)? {
+            TermValue::Iri(iri) => Ok(iri),
+            _ => Err(ReadError::Corrupt("IRI").into()),
+        }
+    }
+
+    /// The id of `term`, including terms added by this transaction.
+    pub fn find(&self, term: &TermValue) -> Result<Option<NodeId>, StoreError> {
+        let Some(encoded) = term::encode(term, |inner| self.find(inner))? else {
+            return Ok(None);
+        };
+        match self.new_ids.get(encoded.as_slice()) {
+            Some(id) => Ok(Some(*id)),
+            None => Ok(self.before.id_of_encoded(&encoded)?),
+        }
+    }
+
+    /// The id of the graph `iri`, which is created if necessary.
+    pub fn intern_graph(&mut self, iri: &str) -> Result<NodeId, StoreError> {
+        let id = self.intern(&TermValue::Iri(iri.to_owned()))?;
+        if !self.before.has_graph(id) {
+            let inferred = u8::from(iri.starts_with(INFERRED_PREFIX));
+            self.batch
+                .insert(&self.store.keyspaces.graphs, id.0.to_be_bytes(), [inferred]);
+        }
+        Ok(id)
+    }
+
+    /// The id of `term`, which is created if necessary.
+    pub fn intern(&mut self, term: &TermValue) -> Result<NodeId, StoreError> {
+        check_iri(term)?;
+        let encoded = term::encode(term, |inner| self.intern(inner).map(Some))?
+            .expect("intern always returns an id");
+        if let Some(id) = self.new_ids.get(encoded.as_slice()) {
+            return Ok(*id);
+        }
+        if let Some(id) = self.before.id_of_encoded(&encoded)? {
+            return Ok(id);
+        }
+        let id = NodeId(*self.next_id + self.new_terms.len() as u64);
+        let k = &self.store.keyspaces;
+        self.batch
+            .insert(&k.ids, term::lookup_key(&encoded), id.0.to_be_bytes());
+        self.batch
+            .insert(&k.terms, id.0.to_be_bytes(), encoded.as_slice());
+        let encoded: Arc<[u8]> = encoded.into();
+        self.new_terms.push(encoded.clone());
+        self.new_ids.insert(encoded, id);
+        Ok(id)
+    }
+}
+
+fn check_iri(term: &TermValue) -> Result<(), StoreError> {
+    match term {
+        TermValue::Iri(iri) if purrdf::iri::is_absolute(iri).ok() != Some(true) => {
+            Err(StoreError::Invalid(format!("not an absolute IRI: {iri}")))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_triple(s: &TermValue, p: &TermValue) -> Result<(), StoreError> {
+    match (s, p) {
+        (TermValue::Iri(_), TermValue::Iri(_)) => Ok(()),
+        (TermValue::Blank { label, .. }, _) | (_, TermValue::Blank { label, .. }) => {
+            Err(StoreError::BlankNode(label.clone()))
+        }
+        _ => Err(StoreError::Invalid(
+            "subject and predicate must be IRIs".to_owned(),
+        )),
+    }
+}
+
+/// Whether the store writes triples with this subject and predicate itself.
+pub(super) fn is_history(s: &str, p: &str) -> bool {
+    s.starts_with(vocab::REIFIER_PREFIX) || p == vocab::VALID_FROM || p == vocab::VALID_UNTIL
+}

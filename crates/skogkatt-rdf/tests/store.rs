@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use purrdf::shapes::shapes::from_dataset;
 use purrdf::sparql::{NativeSparqlEngine, QueryOptions};
-use purrdf::{BlankScope, RdfDataset, SparqlResult, TermValue, parse_dataset};
+use purrdf::{BlankScope, RdfDataset, RdfDatasetBuilder, SparqlResult, TermValue, parse_dataset};
 use skogkatt_rdf::inference::{InferenceOptions, infer};
-use skogkatt_rdf::store::{QueryResult, Store, StoreError, Summary};
+use skogkatt_rdf::store::{QueryResult, REVISIONS_GRAPH, Store, StoreError, Summary};
 use tempfile::TempDir;
 
 const PREFIXES: &str = "
@@ -17,7 +17,8 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 const PLANT: &str = "urn:g:plant";
 const PLACES: &str = "urn:g:places";
-const REVISIONS: &str = "urn:sk:revisions";
+const REVISIONS: &str = "urn:g:revisions";
+const AUTHOR: &str = "http://example.org/arne";
 const OWL: &str = "urn:inferred:owl";
 
 /// One pump whose power changed from 5.5 to 7.5 in the open revision 2.
@@ -106,17 +107,20 @@ fn turtle(text: &str) -> Arc<RdfDataset> {
 fn filled() -> (TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let mut tx = store.transaction().unwrap();
-    for (graph, text) in GRAPHS {
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
+    for (graph, text) in &GRAPHS[..3] {
         tx.load(graph, &turtle(text)).unwrap();
     }
     tx.commit().unwrap();
+    store
+        .replace_inferred(&turtle(GRAPHS[3].1), &turtle(""))
+        .unwrap();
     (dir, store)
 }
 
 /// The same data in purrdf's own dataset, with the shared view copied into the
-/// default graph.
-fn reference() -> Arc<RdfDataset> {
+/// default graph. The record of the transaction comes from the store.
+fn reference(store: &Store) -> Arc<RdfDataset> {
     let mut text = PREFIXES.to_owned();
     for (graph, triples) in GRAPHS {
         text += &format!("GRAPH <{graph}> {{ {triples} }}\n");
@@ -124,7 +128,25 @@ fn reference() -> Arc<RdfDataset> {
             text += triples;
         }
     }
-    parse_dataset(text.as_bytes(), "application/trig", None).unwrap()
+    let mut builder = RdfDatasetBuilder::new();
+    let parsed = parse_dataset(text.as_bytes(), "application/trig", None).unwrap();
+    builder.push_dataset(&parsed).unwrap();
+    let record = store.snapshot().unwrap().graph(REVISIONS_GRAPH).unwrap();
+    assert_eq!(record.quad_count(), 3);
+    let graph = builder.intern_iri(REVISIONS_GRAPH).unwrap();
+    let shacl = builder.intern_iri("urn:inferred:shacl").unwrap();
+    builder.declare_named_graph(shacl).unwrap();
+    for quad in record.quads() {
+        let mut copy = |id| {
+            builder
+                .intern_owned_term(&record.to_owned_term(id))
+                .unwrap()
+        };
+        let (s, p, o) = (copy(quad.s), copy(quad.p), copy(quad.o));
+        builder.push_quad(s, p, o, None).unwrap();
+        builder.push_quad(s, p, o, Some(graph)).unwrap();
+    }
+    builder.freeze().unwrap()
 }
 
 type Solutions<'a> = Option<(&'a [String], &'a [Vec<Option<TermValue>>])>;
@@ -162,7 +184,7 @@ fn iri(name: &str) -> TermValue {
 #[test]
 fn queries_agree_with_the_dataset_in_memory() {
     let (_dir, store) = filled();
-    let reference = reference();
+    let reference = reference(&store);
     let engine = NativeSparqlEngine::new();
     let mut empty = 0;
     for query in QUERIES {
@@ -193,12 +215,13 @@ fn data_survives_reopening() {
     assert_eq!(select(&store, "SELECT * { GRAPH ?g { ?s ?p ?o } }"), before);
 
     // New terms must not reuse the ids of old ones.
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.add(PLANT, &iri("new"), &iri("name"), &iri("other"))
         .unwrap();
     tx.commit().unwrap();
     let after = select(&store, "SELECT * { GRAPH ?g { ?s ?p ?o } }");
-    assert_eq!(after.len(), before.len() + 1);
+    // The triple and three about the transaction.
+    assert_eq!(after.len(), before.len() + 4);
     assert!(before.iter().all(|line| after.contains(line)));
 }
 
@@ -206,9 +229,9 @@ fn data_survives_reopening() {
 fn a_graph_can_be_copied_out_unchanged() {
     let (_dir, store) = filled();
     let snapshot = store.snapshot().unwrap();
-    for (graph, text) in GRAPHS {
+    for (graph, text) in &GRAPHS[..3] {
         let copy = snapshot.graph(graph).unwrap();
-        let mut tx = store.transaction().unwrap();
+        let mut tx = store.transaction(AUTHOR, None).unwrap();
         tx.replace_graph(graph, &copy).unwrap();
         assert_eq!(tx.commit().unwrap(), Summary::default(), "{graph}");
         assert_eq!(
@@ -225,13 +248,13 @@ fn a_transaction_is_all_or_nothing() {
     let count = "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }";
     let before = select(&store, count);
 
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.add(PLANT, &iri("x"), &iri("y"), &iri("z")).unwrap();
     drop(tx);
     assert_eq!(select(&store, count), before);
 
     let old = store.snapshot().unwrap();
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.add(PLANT, &iri("x"), &iri("y"), &iri("z")).unwrap();
     tx.add(PLANT, &iri("p2"), &iri("next"), &iri("p1")).unwrap();
     tx.remove(PLANT, &iri("p3"), &iri("next"), &iri("p2"))
@@ -256,11 +279,11 @@ fn a_transaction_is_all_or_nothing() {
 fn the_last_change_to_a_triple_wins() {
     let (_dir, store) = filled();
     let (s, p, o) = (iri("x"), iri("y"), iri("z"));
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.add(PLANT, &s, &p, &o).unwrap();
     tx.remove(PLANT, &s, &p, &o).unwrap();
     assert_eq!(tx.commit().unwrap(), Summary::default());
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.remove(PLANT, &s, &p, &o).unwrap();
     tx.add(PLANT, &s, &p, &o).unwrap();
     assert_eq!(
@@ -287,7 +310,7 @@ fn a_reifier_can_be_removed() {
         o: purrdf::TermBox::new(power),
     };
     let reifies = TermValue::Iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies".into());
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.remove(PLANT, &iri("a1"), &reifies, &triple).unwrap();
     assert_eq!(
         tx.commit().unwrap(),
@@ -308,7 +331,7 @@ fn a_reifier_can_be_removed() {
 #[test]
 fn unsuitable_input_is_refused() {
     let (dir, store) = filled();
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     let blank = TermValue::Blank {
         label: "b".into(),
         scope: BlankScope::DEFAULT,
@@ -318,7 +341,12 @@ fn unsuitable_input_is_refused() {
     let relative = TermValue::Iri("x".into());
     assert!(tx.add(PLANT, &relative, &iri("y"), &iri("z")).is_err());
     assert!(tx.add("graph", &iri("x"), &iri("y"), &iri("z")).is_err());
+    for graph in [OWL, REVISIONS_GRAPH, "urn:sk:other"] {
+        let error = tx.add(graph, &iri("x"), &iri("y"), &iri("z")).unwrap_err();
+        assert!(matches!(error, StoreError::Managed(_)), "{error}");
+    }
     drop(tx);
+    assert!(store.transaction("arne", None).is_err());
 
     let snapshot = store.snapshot().unwrap();
     for text in ["INSERT DATA { <urn:a> <urn:b> <urn:c> }", "SELECT"] {
@@ -333,7 +361,7 @@ fn long_terms_are_found() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let long = "ä".repeat(100_000);
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.load(
         PLANT,
         &turtle(&format!("ex:a ex:b \"{long}\", \"{long}!\" .")),
@@ -348,7 +376,7 @@ fn long_terms_are_found() {
 fn inference_reads_from_and_writes_to_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.load(
         "urn:g:ontology",
         &turtle("ex:Pump rdfs:subClassOf ex:Device ."),
@@ -361,9 +389,7 @@ fn inference_reads_from_and_writes_to_the_store() {
     let update = || {
         let explicit = store.snapshot().unwrap().explicit().unwrap();
         let result = infer(&explicit, &shapes, InferenceOptions::default()).unwrap();
-        let mut tx = store.transaction().unwrap();
-        tx.replace_graph(OWL, &result.owl).unwrap();
-        tx.commit().unwrap()
+        store.replace_inferred(&result.owl, &result.shacl).unwrap()
     };
     let query = "SELECT ?s { GRAPH <urn:inferred:owl> { ?s a ex:Device } }";
 
@@ -372,7 +398,7 @@ fn inference_reads_from_and_writes_to_the_store() {
     assert_eq!(update(), Summary::default(), "nothing changed");
 
     let rdf_type = TermValue::Iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into());
-    let mut tx = store.transaction().unwrap();
+    let mut tx = store.transaction(AUTHOR, None).unwrap();
     tx.remove(PLANT, &iri("p2"), &rdf_type, &iri("Pump"))
         .unwrap();
     tx.commit().unwrap();

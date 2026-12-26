@@ -9,9 +9,11 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 fjall.workspace = true
+jiff.workspace = true
 purrdf.workspace = true
 purrdf-core.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

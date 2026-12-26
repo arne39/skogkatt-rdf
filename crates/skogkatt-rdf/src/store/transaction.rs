@@ -1,71 +1,52 @@
-//! Writing.
+//! Writing with an author and a history.
 
-use std::collections::HashMap;
-use std::sync::MutexGuard;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use fjall::{OwnedWriteBatch, PersistMode};
-use purrdf::{DatasetView, GraphMatch, RdfDataset, TermId, TermRef, TermValue};
-use purrdf_core::dataset_view::TermGuard;
+use purrdf::{DatasetView, GraphMatch, RdfDataset, TermBox, TermValue};
 
-use super::term::{self, NodeId};
-use super::{INFERRED_PREFIX, REIFIES, Snapshot, Store, StoreError};
+use super::batch::{Batch, Row, Summary, is_history};
+use super::term::NodeId;
+use super::{
+    INFERRED_PREFIX, MANAGED_PREFIX, REIFIES, REVISIONS_GRAPH, ReadError, StoreError, invalid,
+};
+use crate::vocab;
 
-/// How many triples a commit changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Summary {
-    /// Triples that were not in their graph before.
-    pub added: usize,
-    /// Triples that are no longer in their graph.
-    pub removed: usize,
-}
-
-/// A set of changes that takes effect as a whole, or not at all if it is
-/// dropped without [`Transaction::commit`].
+/// A set of changes by one author. It takes effect as a whole, or not at all
+/// if it is dropped without [`Transaction::commit`].
+///
+/// Only data graphs can be changed. The history of revisioned objects follows
+/// from the changes and cannot be written directly.
+///
+/// To refer to a single triple of an object, use its reifier from
+/// [`super::Snapshot::reifier`] as a value. The store keeps such reifiers.
 pub struct Transaction<'a> {
-    store: &'a Store,
-    next_id: MutexGuard<'a, u64>,
-    /// The state before the transaction.
-    before: Snapshot,
-    batch: OwnedWriteBatch,
-    new_terms: HashMap<Vec<u8>, NodeId>,
-    allocated: u64,
-    /// Whether each touched triple is present afterwards.
-    rows: HashMap<Row, bool>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Row {
-    s: NodeId,
-    p: NodeId,
-    o: NodeId,
-    g: NodeId,
-    /// The parts of the triple term `o`, if this row binds a reifier.
-    target: Option<[NodeId; 3]>,
-}
-
-fn key<const N: usize>(ids: [NodeId; N]) -> Vec<u8> {
-    ids.iter().flat_map(|id| id.0.to_be_bytes()).collect()
+    batch: Batch<'a>,
+    author: String,
+    reason: Option<String>,
 }
 
 impl<'a> Transaction<'a> {
-    pub(super) fn new(store: &'a Store, next_id: MutexGuard<'a, u64>, before: Snapshot) -> Self {
-        Self {
-            store,
-            allocated: *next_id,
-            next_id,
-            before,
-            batch: store.db.batch().durability(Some(PersistMode::SyncAll)),
-            new_terms: HashMap::new(),
-            rows: HashMap::new(),
+    pub(super) fn new(
+        batch: Batch<'a>,
+        author: &str,
+        reason: Option<&str>,
+    ) -> Result<Self, StoreError> {
+        if purrdf::iri::is_absolute(author).ok() != Some(true) {
+            return Err(invalid(format!("the author must be an IRI: {author}")));
         }
+        Ok(Self {
+            batch,
+            author: author.to_owned(),
+            reason: reason.map(str::to_owned),
+        })
     }
 
     /// Adds one triple to the graph `graph`.
     ///
     /// # Errors
     ///
-    /// Fails on blank nodes, on relative IRIs, and if subject or predicate is
-    /// not an IRI.
+    /// Fails on blank nodes, on relative IRIs, if subject or predicate is not
+    /// an IRI, and if only the store may write the triple.
     pub fn add(
         &mut self,
         graph: &str,
@@ -73,25 +54,10 @@ impl<'a> Transaction<'a> {
         p: &TermValue,
         o: &TermValue,
     ) -> Result<(), StoreError> {
-        check_triple(s, p)?;
-        let g = self.intern_graph(graph)?;
-        let (s_id, p_id, o_id) = (self.intern(s)?, self.intern(p)?, self.intern(o)?);
-        let target = match o {
-            TermValue::Triple { s, p, o } if p_id == REIFIES => {
-                Some([self.intern(s)?, self.intern(p)?, self.intern(o)?])
-            }
-            _ => None,
-        };
-        self.rows.insert(
-            Row {
-                s: s_id,
-                p: p_id,
-                o: o_id,
-                g,
-                target,
-            },
-            true,
-        );
+        check_writable(graph, s, p)?;
+        let g = self.batch.intern_graph(graph)?;
+        let row = self.batch.row(g, s, p, o)?;
+        self.batch.set(row, true);
         Ok(())
     }
 
@@ -100,7 +66,8 @@ impl<'a> Transaction<'a> {
     ///
     /// # Errors
     ///
-    /// Fails on blank nodes and if the store cannot be read.
+    /// Fails on blank nodes, if only the store may write the triple, and if the
+    /// store cannot be read.
     pub fn remove(
         &mut self,
         graph: &str,
@@ -108,225 +75,701 @@ impl<'a> Transaction<'a> {
         p: &TermValue,
         o: &TermValue,
     ) -> Result<(), StoreError> {
-        let g = self.find(&TermValue::Iri(graph.to_owned()))?;
-        let ids = (g, self.find(s)?, self.find(p)?, self.find(o)?);
-        let (Some(g), Some(s), Some(p), Some(o_id)) = ids else {
-            return Ok(());
-        };
-        let target = match o {
-            TermValue::Triple { s, p: tp, o } if p == REIFIES => {
-                match (self.find(s)?, self.find(tp)?, self.find(o)?) {
-                    (Some(s), Some(p), Some(o)) => Some([s, p, o]),
-                    _ => return Ok(()),
-                }
-            }
-            _ => None,
-        };
-        self.rows.insert(
-            Row {
-                s,
-                p,
-                o: o_id,
-                g,
-                target,
-            },
-            false,
-        );
+        check_writable(graph, s, p)?;
+        if let Some(row) = self.batch.find_row(graph, s, p, o)? {
+            self.batch.set(row, false);
+        }
         Ok(())
     }
 
     /// Adds the default graph of `data` to the graph `graph`.
     ///
+    /// Blank nodes are replaced by IRIs that depend only on the graph and on
+    /// what `data` says about them. History in `data` is accepted if the store
+    /// contains exactly the same, so an exported graph can be edited and read
+    /// again.
+    ///
     /// # Errors
     ///
-    /// As [`Transaction::add`]. Also fails if `data` has named graphs.
+    /// Fails on invalid IRIs, if `data` has named graphs, and if it contains
+    /// history that the store does not.
     pub fn load(&mut self, graph: &str, data: &RdfDataset) -> Result<(), StoreError> {
-        if data.named_graphs().next().is_some() {
-            return Err(StoreError::Invalid(
-                "expected triples without named graphs".to_owned(),
-            ));
-        }
-        let g = self.intern_graph(graph)?;
-        let mut known: Vec<Option<NodeId>> = vec![None; data.term_count()];
-        let rows = data
-            .quads()
-            .chain(data.reifier_quads())
-            .chain(data.annotation_quads());
-        for quad in rows {
-            let mut intern = |id: TermId| -> Result<NodeId, StoreError> {
-                if let Some(id) = known[id.index()] {
-                    return Ok(id);
-                }
-                let new = self.intern(&data.term_value(id))?;
-                known[id.index()] = Some(new);
-                Ok(new)
-            };
-            let (s, p, o) = (intern(quad.s)?, intern(quad.p)?, intern(quad.o)?);
-            let target = match data.resolve(quad.o) {
-                TermRef::Triple { s, p: tp, o } if p == REIFIES => {
-                    Some([intern(s)?, intern(tp)?, intern(o)?])
-                }
-                _ => None,
-            };
-            self.rows.insert(Row { s, p, o, g, target }, true);
+        check_graph(graph)?;
+        for (row, history) in self.batch.read(graph, data)? {
+            if !history {
+                self.batch.set(row, true);
+            } else if !self.batch.is_stored(&row)? {
+                return Err(StoreError::Managed(format!(
+                    "the history <{}> <{}>",
+                    self.batch.iri(row.s)?,
+                    self.batch.iri(row.p)?
+                )));
+            }
         }
         Ok(())
     }
 
-    /// Makes the graph `graph` equal to the default graph of `data`. Only the
-    /// differences are written.
+    /// Makes the graph `graph` equal to the default graph of `data`, apart from
+    /// the history. Only the differences are written.
     ///
     /// # Errors
     ///
     /// As [`Transaction::load`].
     pub fn replace_graph(&mut self, graph: &str, data: &RdfDataset) -> Result<(), StoreError> {
-        let id = self.intern_graph(graph)?;
-        for (row, present) in &mut self.rows {
-            if row.g == id {
-                *present = false;
+        check_graph(graph)?;
+        let g = self.batch.intern_graph(graph)?;
+        let stored = self.batch.stored_in(g)?;
+        let valid_from = self.batch.find(&iri(vocab::VALID_FROM))?;
+        let reifiers: HashSet<NodeId> = stored
+            .iter()
+            .filter(|row| Some(row.p) == valid_from)
+            .map(|row| row.s)
+            .collect();
+        let touched: Vec<Row> = self.batch.touched().collect();
+        for row in stored.into_iter().chain(touched) {
+            if row.g == g && !reifiers.contains(&row.s) {
+                self.batch.set(row, false);
             }
-        }
-        let scope = GraphMatch::Named(id);
-        for quad in self.before.quads_for_pattern(None, None, None, scope) {
-            let row = Row {
-                s: quad.s,
-                p: quad.p,
-                o: quad.o,
-                g: id,
-                target: None,
-            };
-            self.rows.insert(row, false);
-        }
-        for quad in self.before.reifier_quads_in_graph(scope) {
-            let stored = self.before.resolve(quad.o)?;
-            let target = match stored.term() {
-                TermRef::Triple { s, p, o } => Some([s, p, o]),
-                _ => None,
-            };
-            let row = Row {
-                s: quad.s,
-                p: quad.p,
-                o: quad.o,
-                g: id,
-                target,
-            };
-            self.rows.insert(row, false);
-        }
-        if let Some(error) = self.before.read_error() {
-            return Err(error.into());
         }
         self.load(graph, data)
     }
 
-    /// Writes all changes to disk and makes them visible.
+    /// Writes all changes and their history to disk and makes them visible.
+    /// The summary does not count the history.
     ///
     /// # Errors
     ///
-    /// Fails if the store cannot be read or written. Nothing is changed then.
+    /// Fails if a part belongs to several objects, or if the store cannot be
+    /// read or written. Nothing is changed then.
     pub fn commit(mut self) -> Result<Summary, StoreError> {
-        let k = &self.store.keyspaces;
-        let mut summary = Summary::default();
-        for (&row, &present) in &self.rows {
-            let Row { s, p, o, g, target } = row;
-            let keys = match target {
-                Some([ts, tp, to]) => vec![
-                    (&k.reifier_rtg, key([s, o, g])),
-                    (&k.reifier_spotrg, key([ts, tp, to, o, s, g])),
-                    (&k.reifier_osptrg, key([to, ts, tp, o, s, g])),
-                ],
-                None => vec![
-                    (&k.spog, key([s, p, o, g])),
-                    (&k.posg, key([p, o, s, g])),
-                    (&k.ospg, key([o, s, p, g])),
-                    (&k.gspo, key([g, s, p, o])),
-                ],
-            };
-            let (index, first) = &keys[0];
-            if self.before.contains_key(index, first)? == present {
-                continue;
+        let changes = self.batch.changes()?;
+        if changes.is_empty() {
+            return Ok(Summary::default());
+        }
+        let mut writer = Writer::new(&mut self.batch, &self.author, self.reason.as_deref())?;
+        writer.added_values = changes
+            .iter()
+            .filter(|(_, present)| *present)
+            .map(|(row, _)| row.o)
+            .collect();
+        let events = events(writer.batch, &writer.terms, &changes)?;
+        for (object, events) in events {
+            let revision = writer.open_revision(object)?;
+            for row in events.ended {
+                writer.end(row, &revision)?;
             }
-            if present {
-                summary.added += 1;
-            } else {
-                summary.removed += 1;
-            }
-            for (index, key) in keys {
-                if present {
-                    self.batch.insert(index, key, []);
-                } else {
-                    self.batch.remove(index, key);
-                }
+            for row in events.begun {
+                writer.begin(row, &revision)?;
             }
         }
-        self.batch
-            .insert(&k.meta, "next_id", self.allocated.to_be_bytes());
         self.batch.commit()?;
-        *self.next_id = self.allocated;
-        Ok(summary)
-    }
-
-    /// The id of `term`, including terms added by this transaction.
-    fn find(&self, term: &TermValue) -> Result<Option<NodeId>, StoreError> {
-        let Some(encoded) = term::encode(term, |inner| self.find(inner))? else {
-            return Ok(None);
-        };
-        match self.new_terms.get(&encoded) {
-            Some(id) => Ok(Some(*id)),
-            None => Ok(self.before.id_of_encoded(&encoded)?),
-        }
-    }
-
-    /// The id of the graph `iri`, which is created if necessary.
-    fn intern_graph(&mut self, iri: &str) -> Result<NodeId, StoreError> {
-        let id = self.intern(&TermValue::Iri(iri.to_owned()))?;
-        if !self.before.has_graph(id) {
-            let inferred = u8::from(iri.starts_with(INFERRED_PREFIX));
-            self.batch
-                .insert(&self.store.keyspaces.graphs, id.0.to_be_bytes(), [inferred]);
-        }
-        Ok(id)
-    }
-
-    /// The id of `term`, which is created if necessary.
-    fn intern(&mut self, term: &TermValue) -> Result<NodeId, StoreError> {
-        check_iri(term)?;
-        let encoded = term::encode(term, |inner| self.intern(inner).map(Some))?
-            .expect("intern always returns an id");
-        if let Some(id) = self.new_terms.get(&encoded) {
-            return Ok(*id);
-        }
-        if let Some(id) = self.before.id_of_encoded(&encoded)? {
-            return Ok(id);
-        }
-        let id = NodeId(self.allocated);
-        self.allocated += 1;
-        let k = &self.store.keyspaces;
-        self.batch
-            .insert(&k.ids, term::lookup_key(&encoded), id.0.to_be_bytes());
-        self.batch
-            .insert(&k.terms, id.0.to_be_bytes(), encoded.as_slice());
-        self.new_terms.insert(encoded, id);
-        Ok(id)
+        Ok(Summary::of(&changes))
     }
 }
 
-fn check_iri(term: &TermValue) -> Result<(), StoreError> {
-    match term {
-        TermValue::Iri(iri) if purrdf::iri::is_absolute(iri).ok() != Some(true) => {
-            Err(StoreError::Invalid(format!("not an absolute IRI: {iri}")))
+/// See [`super::Store::publish`].
+pub(super) fn publish(
+    batch: Batch<'_>,
+    objects: &[&str],
+    author: &str,
+    reason: Option<&str>,
+) -> Result<(), StoreError> {
+    // Checks the author.
+    let Transaction { mut batch, .. } = Transaction::new(batch, author, reason)?;
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let mut writer = Writer::new(&mut batch, author, reason)?;
+    for object in objects.iter().collect::<BTreeSet<_>>() {
+        let revision = match writer.batch.find(&iri(object))? {
+            Some(id) => writer.latest_revision(id)?,
+            None => None,
+        };
+        match revision {
+            Some(revision) if revision.open => writer.publish(&revision)?,
+            _ => return Err(StoreError::NothingToPublish((*object).to_owned())),
+        }
+    }
+    batch.commit()?;
+    Ok(())
+}
+
+fn check_graph(graph: &str) -> Result<(), StoreError> {
+    if graph.starts_with(INFERRED_PREFIX) || graph.starts_with(MANAGED_PREFIX) {
+        return Err(StoreError::Managed(format!("the graph <{graph}>")));
+    }
+    Ok(())
+}
+
+fn check_writable(graph: &str, s: &TermValue, p: &TermValue) -> Result<(), StoreError> {
+    check_graph(graph)?;
+    match (s, p) {
+        (TermValue::Iri(s), TermValue::Iri(p)) if is_history(s, p) => {
+            Err(StoreError::Managed(format!("the history <{s}> <{p}>")))
         }
         _ => Ok(()),
     }
 }
 
-fn check_triple(s: &TermValue, p: &TermValue) -> Result<(), StoreError> {
-    match (s, p) {
-        (TermValue::Iri(_), TermValue::Iri(_)) => Ok(()),
-        (TermValue::Blank { label, .. }, _) | (_, TermValue::Blank { label, .. }) => {
-            Err(StoreError::BlankNode(label.clone()))
+fn iri(iri: &str) -> TermValue {
+    TermValue::Iri(iri.to_owned())
+}
+
+fn literal(text: &str, datatype: &str) -> TermValue {
+    TermValue::Literal {
+        lexical_form: text.to_owned(),
+        datatype: datatype.to_owned(),
+        language: None,
+        direction: None,
+    }
+}
+
+/// The ids of the terms that decide about the history.
+struct Terms {
+    rdf_type: NodeId,
+    revisioned: NodeId,
+    part_property: NodeId,
+    valid_from: NodeId,
+    valid_until: NodeId,
+    invalidated_by: NodeId,
+    /// The graph with the revisions.
+    revisions: NodeId,
+}
+
+/// The triples of one object that a transaction ends and begins.
+#[derive(Default)]
+struct Events {
+    ended: Vec<Row>,
+    begun: Vec<Row>,
+}
+
+/// Assigns the changes to revisioned objects. Changes elsewhere have no
+/// history and are left out.
+///
+/// A triple also ends or begins when its subject moves to another object, or
+/// becomes or ceases to be revisioned.
+fn events(
+    batch: &Batch<'_>,
+    terms: &Terms,
+    changes: &[(Row, bool)],
+) -> Result<BTreeMap<NodeId, Events>, StoreError> {
+    let mut view = View::new(batch, terms, changes)?;
+
+    // Nodes that may belong to another object than before.
+    let mut queue = Vec::new();
+    for (row, _) in changes {
+        if row.p == terms.rdf_type && row.o == terms.revisioned {
+            queue.push(row.s);
+        } else if row.p == terms.rdf_type && row.o == terms.part_property {
+            for after in [false, true] {
+                let links = view.rows(None, Some(row.s), None, after)?;
+                queue.extend(links.iter().map(|link| link.o));
+            }
         }
-        _ => Err(StoreError::Invalid(
-            "subject and predicate must be IRIs".to_owned(),
-        )),
+        if view.parts.contains(&row.p) {
+            queue.push(row.o);
+        }
+    }
+    let mut moved = BTreeSet::new();
+    while let Some(node) = queue.pop() {
+        if moved.contains(&node) || view.owner(node, false)? == view.owner(node, true)? {
+            continue;
+        }
+        moved.insert(node);
+        for after in [false, true] {
+            queue.extend(view.children(node, after)?);
+        }
+    }
+
+    let mut events: BTreeMap<NodeId, Events> = BTreeMap::new();
+    for (row, present) in changes {
+        if moved.contains(&row.s) {
+            continue;
+        }
+        if let Some(object) = view.owner(row.s, true)? {
+            let events = events.entry(object).or_default();
+            if *present {
+                events.begun.push(*row);
+            } else {
+                events.ended.push(*row);
+            }
+        }
+    }
+    for node in moved {
+        if let Some(object) = view.owner(node, false)? {
+            let rows = view.rows(Some(node), None, None, false)?;
+            events.entry(object).or_default().ended.extend(rows);
+        }
+        if let Some(object) = view.owner(node, true)? {
+            let rows = view.rows(Some(node), None, None, true)?;
+            events.entry(object).or_default().begun.extend(rows);
+        }
+    }
+    Ok(events)
+}
+
+/// The data graphs before and after a transaction.
+struct View<'v, 'a> {
+    batch: &'v Batch<'a>,
+    terms: &'v Terms,
+    changes: &'v [(Row, bool)],
+    by_subject: HashMap<NodeId, Vec<usize>>,
+    by_object: HashMap<NodeId, Vec<usize>>,
+    /// Properties that are part properties before or after.
+    parts: BTreeSet<NodeId>,
+    owners: HashMap<(NodeId, bool), Option<NodeId>>,
+}
+
+impl<'v, 'a> View<'v, 'a> {
+    fn new(
+        batch: &'v Batch<'a>,
+        terms: &'v Terms,
+        changes: &'v [(Row, bool)],
+    ) -> Result<Self, StoreError> {
+        let mut view = Self {
+            batch,
+            terms,
+            changes,
+            by_subject: HashMap::new(),
+            by_object: HashMap::new(),
+            parts: BTreeSet::new(),
+            owners: HashMap::new(),
+        };
+        for (index, (row, _)) in changes.iter().enumerate() {
+            view.by_subject.entry(row.s).or_default().push(index);
+            view.by_object.entry(row.o).or_default().push(index);
+        }
+        for after in [false, true] {
+            let declarations =
+                view.rows(None, Some(terms.rdf_type), Some(terms.part_property), after)?;
+            view.parts.extend(declarations.iter().map(|row| row.s));
+        }
+        Ok(view)
+    }
+
+    /// The rows of all data graphs that match a pattern.
+    fn rows(
+        &self,
+        s: Option<NodeId>,
+        p: Option<NodeId>,
+        o: Option<NodeId>,
+        after: bool,
+    ) -> Result<Vec<Row>, StoreError> {
+        let before = &self.batch.before;
+        let mut rows = Vec::new();
+        // Nothing is stored about a new term.
+        if ![s, p, o]
+            .into_iter()
+            .flatten()
+            .any(|id| self.batch.is_new(id))
+        {
+            let reifiers = match (s, p) {
+                (Some(s), None) => Some(before.reifier_quads_of(s)),
+                _ => None,
+            };
+            for quad in before
+                .quads_for_pattern(s, p, o, GraphMatch::Any)
+                .chain(reifiers.into_iter().flatten())
+            {
+                if quad
+                    .g
+                    .is_some_and(|g| g != self.terms.revisions && !before.is_inferred(g))
+                {
+                    rows.push(self.batch.stored_row(quad)?);
+                }
+            }
+            before.check()?;
+        }
+        if !after {
+            return Ok(rows);
+        }
+        let all: Vec<usize>;
+        let candidates = match (s, o) {
+            (Some(s), _) => self.by_subject.get(&s).map_or(&[][..], Vec::as_slice),
+            (None, Some(o)) => self.by_object.get(&o).map_or(&[][..], Vec::as_slice),
+            (None, None) => {
+                all = (0..self.changes.len()).collect();
+                &all
+            }
+        };
+        let mut removed = HashSet::new();
+        let mut added = Vec::new();
+        for &index in candidates {
+            let (row, present) = self.changes[index];
+            let matches = s.is_none_or(|s| s == row.s)
+                && p.is_none_or(|p| p == row.p)
+                && o.is_none_or(|o| o == row.o);
+            if matches && present {
+                added.push(row);
+            } else if matches {
+                removed.insert(row);
+            }
+        }
+        rows.retain(|row| !removed.contains(row));
+        rows.extend(added);
+        Ok(rows)
+    }
+
+    /// The values of the part properties of `node`.
+    fn children(&self, node: NodeId, after: bool) -> Result<Vec<NodeId>, StoreError> {
+        self.links(after, |property| (Some(node), property, None), |row| row.o)
+    }
+
+    /// The nodes that have `node` as a part.
+    fn parents(&self, node: NodeId, after: bool) -> Result<Vec<NodeId>, StoreError> {
+        self.links(after, |property| (None, property, Some(node)), |row| row.s)
+    }
+
+    fn links(
+        &self,
+        after: bool,
+        pattern: impl Fn(Option<NodeId>) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>),
+        end: impl Fn(&Row) -> NodeId,
+    ) -> Result<Vec<NodeId>, StoreError> {
+        let mut ends = Vec::new();
+        for &property in &self.parts {
+            let declared = self.rows(
+                Some(property),
+                Some(self.terms.rdf_type),
+                Some(self.terms.part_property),
+                after,
+            )?;
+            if !declared.is_empty() {
+                let (s, p, o) = pattern(Some(property));
+                ends.extend(self.rows(s, p, o, after)?.iter().map(&end));
+            }
+        }
+        Ok(ends)
+    }
+
+    /// The revisioned object that `node` is or belongs to.
+    fn owner(&mut self, node: NodeId, after: bool) -> Result<Option<NodeId>, StoreError> {
+        if let Some(owner) = self.owners.get(&(node, after)) {
+            return Ok(*owner);
+        }
+        let mut owner = None;
+        let mut seen = HashSet::from([node]);
+        let mut queue = vec![node];
+        while let Some(next) = queue.pop() {
+            let typed = self.rows(
+                Some(next),
+                Some(self.terms.rdf_type),
+                Some(self.terms.revisioned),
+                after,
+            )?;
+            if typed.is_empty() {
+                for parent in self.parents(next, after)? {
+                    if seen.insert(parent) {
+                        queue.push(parent);
+                    }
+                }
+            } else if let Some(first) = owner {
+                return Err(StoreError::SharedPart {
+                    part: self.batch.iri(node)?,
+                    first: self.batch.iri(first)?,
+                    second: self.batch.iri(next)?,
+                });
+            } else {
+                owner = Some(next);
+            }
+        }
+        self.owners.insert((node, after), owner);
+        Ok(owner)
+    }
+}
+
+struct Revision {
+    id: NodeId,
+    number: u64,
+    open: bool,
+}
+
+/// Writes revisions and reifiers for one activity.
+struct Writer<'b, 'a> {
+    batch: &'b mut Batch<'a>,
+    terms: Terms,
+    author: TermValue,
+    activity: TermValue,
+    time: TermValue,
+    /// The objects of all triples that the transaction adds.
+    added_values: HashSet<NodeId>,
+}
+
+impl<'b, 'a> Writer<'b, 'a> {
+    /// Records the activity.
+    fn new(
+        batch: &'b mut Batch<'a>,
+        author: &str,
+        reason: Option<&str>,
+    ) -> Result<Self, StoreError> {
+        let mut id = |term| batch.intern(&iri(term));
+        let terms = Terms {
+            rdf_type: id(vocab::RDF_TYPE)?,
+            revisioned: id(vocab::REVISIONED_OBJECT)?,
+            part_property: id(vocab::PART_PROPERTY)?,
+            valid_from: id(vocab::VALID_FROM)?,
+            valid_until: id(vocab::VALID_UNTIL)?,
+            invalidated_by: id(vocab::PROV_INVALIDATED_BY)?,
+            revisions: batch.intern_graph(REVISIONS_GRAPH)?,
+        };
+        let activity = format!("{}{}", vocab::TRANSACTION_PREFIX, uuid::Uuid::now_v7());
+        let time = jiff::Timestamp::now().to_string();
+        let mut writer = Self {
+            batch,
+            terms,
+            author: iri(author),
+            activity: iri(&activity),
+            time: literal(&time, vocab::XSD_DATE_TIME),
+            added_values: HashSet::new(),
+        };
+        let activity = writer.activity.clone();
+        writer.describe(&activity, vocab::RDF_TYPE, &iri(vocab::PROV_ACTIVITY))?;
+        writer.describe(&activity, vocab::PROV_ASSOCIATED_WITH, &iri(author))?;
+        writer.describe(&activity, vocab::PROV_ENDED_AT, &writer.time.clone())?;
+        if let Some(reason) = reason {
+            let reason = literal(reason, vocab::XSD_STRING);
+            writer.describe(&activity, vocab::RDFS_COMMENT, &reason)?;
+        }
+        Ok(writer)
+    }
+
+    /// Adds a triple to the graph with the revisions.
+    fn describe(&mut self, s: &TermValue, p: &str, o: &TermValue) -> Result<(), StoreError> {
+        let row = self.batch.row(self.terms.revisions, s, &iri(p), o)?;
+        self.batch.set(row, true);
+        Ok(())
+    }
+
+    fn latest_revision(&self, object: NodeId) -> Result<Option<Revision>, StoreError> {
+        let ids = (
+            self.batch.find(&iri(vocab::PROV_SPECIALIZATION_OF))?,
+            self.batch.find(&iri(vocab::REVISION_NUMBER))?,
+            self.batch.find(&iri(vocab::STATUS))?,
+            self.batch.find(&iri(vocab::OPEN))?,
+        );
+        let (Some(specialization), Some(number), Some(status), Some(open)) = ids else {
+            return Ok(None);
+        };
+        let mut latest: Option<Revision> = None;
+        for id in self.subjects(specialization, object)? {
+            let numbers = self.objects(id, number, self.terms.revisions)?;
+            let number = match numbers
+                .first()
+                .map(|id| self.batch.value(*id))
+                .transpose()?
+            {
+                Some(TermValue::Literal { lexical_form, .. }) => lexical_form.parse().ok(),
+                _ => None,
+            };
+            let number = number.ok_or(ReadError::Corrupt("revision number"))?;
+            if latest.as_ref().is_none_or(|latest| latest.number < number) {
+                let open = self
+                    .objects(id, status, self.terms.revisions)?
+                    .contains(&open);
+                latest = Some(Revision { id, number, open });
+            }
+        }
+        Ok(latest)
+    }
+
+    /// The stored subjects in the graph with the revisions.
+    fn subjects(&self, p: NodeId, o: NodeId) -> Result<Vec<NodeId>, StoreError> {
+        if self.batch.is_new(p) || self.batch.is_new(o) || self.batch.is_new(self.terms.revisions) {
+            return Ok(Vec::new());
+        }
+        let before = &self.batch.before;
+        let subjects = before
+            .quads_for_pattern(
+                None,
+                Some(p),
+                Some(o),
+                GraphMatch::Named(self.terms.revisions),
+            )
+            .map(|quad| quad.s)
+            .collect();
+        before.check()?;
+        Ok(subjects)
+    }
+
+    fn objects(&self, s: NodeId, p: NodeId, g: NodeId) -> Result<Vec<NodeId>, StoreError> {
+        let before = &self.batch.before;
+        let objects = before
+            .quads_for_pattern(Some(s), Some(p), None, GraphMatch::Named(g))
+            .map(|quad| quad.o)
+            .collect();
+        before.check()?;
+        Ok(objects)
+    }
+
+    /// The open revision of `object`, which is created if necessary.
+    fn open_revision(&mut self, object: NodeId) -> Result<Revision, StoreError> {
+        let latest = self.latest_revision(object)?;
+        let number = match &latest {
+            Some(revision) if revision.open => return Ok(latest.expect("just matched")),
+            Some(revision) => revision.number + 1,
+            None => 1,
+        };
+        let object = self.batch.iri(object)?;
+        let revision = iri(&format!("{object}/r{number}"));
+        let object = iri(&object);
+        self.describe(&revision, vocab::RDF_TYPE, &iri(vocab::REVISION))?;
+        self.describe(&revision, vocab::RDF_TYPE, &iri(vocab::PROV_ENTITY))?;
+        self.describe(&revision, vocab::PROV_SPECIALIZATION_OF, &object)?;
+        self.describe(&object, vocab::PAV_HAS_VERSION, &revision)?;
+        let text = literal(&number.to_string(), vocab::XSD_INTEGER);
+        self.describe(&revision, vocab::REVISION_NUMBER, &text)?;
+        self.describe(&revision, vocab::STATUS, &iri(vocab::OPEN))?;
+        if let Some(previous) = latest {
+            let previous = self.batch.value(previous.id)?;
+            self.describe(&revision, vocab::PROV_REVISION_OF, &previous)?;
+            self.describe(&revision, vocab::PAV_PREVIOUS_VERSION, &previous)?;
+        }
+        Ok(Revision {
+            id: self.batch.intern(&revision)?,
+            number,
+            open: true,
+        })
+    }
+
+    fn publish(&mut self, revision: &Revision) -> Result<(), StoreError> {
+        let subject = self.batch.value(revision.id)?;
+        let status = iri(vocab::STATUS);
+        let open = self
+            .batch
+            .row(self.terms.revisions, &subject, &status, &iri(vocab::OPEN))?;
+        self.batch.set(open, false);
+        self.describe(&subject, vocab::STATUS, &iri(vocab::PUBLISHED))?;
+        let version = literal(&revision.number.to_string(), vocab::XSD_STRING);
+        self.describe(&subject, vocab::PAV_VERSION, &version)?;
+        self.describe(&subject, vocab::PROV_GENERATED_AT, &self.time.clone())?;
+        self.describe(&subject, vocab::PROV_ATTRIBUTED_TO, &self.author.clone())?;
+        self.describe(&subject, vocab::PROV_GENERATED_BY, &self.activity.clone())
+    }
+
+    /// The stored reifiers of the triple in `row` with their first and, if any,
+    /// their last revision.
+    fn reifiers(&self, row: Row) -> Result<Vec<(Row, NodeId, Option<NodeId>)>, StoreError> {
+        let Some(triple) = self.batch.find(&self.triple(row)?)? else {
+            return Ok(Vec::new());
+        };
+        if self.batch.is_new(triple) || self.batch.is_new(row.g) {
+            return Ok(Vec::new());
+        }
+        let before = &self.batch.before;
+        let mut found = Vec::new();
+        for quad in before.reifier_quads_for_target(triple, GraphMatch::Named(row.g)) {
+            // Reifiers without a first revision are not from the store.
+            if let [from] = self.objects(quad.s, self.terms.valid_from, row.g)?[..] {
+                let until = self.objects(quad.s, self.terms.valid_until, row.g)?;
+                found.push((self.batch.stored_row(quad)?, from, until.first().copied()));
+            }
+        }
+        before.check()?;
+        Ok(found)
+    }
+
+    fn triple(&self, row: Row) -> Result<TermValue, StoreError> {
+        Ok(TermValue::Triple {
+            s: TermBox::new(self.batch.value(row.s)?),
+            p: TermBox::new(self.batch.value(row.p)?),
+            o: TermBox::new(self.batch.value(row.o)?),
+        })
+    }
+
+    /// Whether a triple refers to `reifier` after the transaction, or did so in
+    /// a recorded revision.
+    fn is_referenced(&self, reifier: Row) -> Result<bool, StoreError> {
+        let id = reifier.s;
+        if self.added_values.contains(&id) {
+            return Ok(true);
+        }
+        let before = &self.batch.before;
+        let direct = before.quads_for_pattern(None, None, Some(id), GraphMatch::Any);
+        let recorded = before.reifier_quads_for_components([None, None, Some(id)], GraphMatch::Any);
+        for quad in direct.chain(recorded) {
+            if quad.g.is_some_and(|g| !before.is_inferred(g))
+                && !self.batch.is_removed(&self.batch.stored_row(quad)?)
+            {
+                return Ok(true);
+            }
+        }
+        before.check()?;
+        Ok(false)
+    }
+
+    /// Records that the triple is not part of `revision` any more.
+    fn end(&mut self, row: Row, revision: &Revision) -> Result<(), StoreError> {
+        let (reifier, from, _) = self
+            .reifiers(row)?
+            .into_iter()
+            .find(|(_, _, until)| until.is_none())
+            .ok_or(ReadError::Corrupt("history of a triple"))?;
+        if from == revision.id && !self.is_referenced(reifier)? {
+            // It only ever existed in this draft.
+            self.batch.set(reifier, false);
+            let details = self.batch.before.quads_for_pattern(
+                Some(reifier.s),
+                None,
+                None,
+                GraphMatch::Named(row.g),
+            );
+            let details = details
+                .map(|quad| self.batch.stored_row(quad))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.batch.before.check()?;
+            for detail in details {
+                self.batch.set(detail, false);
+            }
+            return Ok(());
+        }
+        let subject = self.batch.value(reifier.s)?;
+        let until = self.batch.value(revision.id)?;
+        let activity = self.activity.clone();
+        self.note(row.g, &subject, vocab::VALID_UNTIL, &until)?;
+        self.note(row.g, &subject, vocab::PROV_INVALIDATED_BY, &activity)
+    }
+
+    /// Records that the triple is part of `revision` from now on.
+    fn begin(&mut self, row: Row, revision: &Revision) -> Result<(), StoreError> {
+        let ended = self
+            .reifiers(row)?
+            .into_iter()
+            .find(|(_, _, until)| *until == Some(revision.id));
+        if let Some((reifier, _, _)) = ended {
+            // The draft removed it, so taking that back leaves no trace.
+            for p in [self.terms.valid_until, self.terms.invalidated_by] {
+                for o in self.objects(reifier.s, p, row.g)? {
+                    let detail = Row {
+                        s: reifier.s,
+                        p,
+                        o,
+                        g: row.g,
+                        target: None,
+                    };
+                    self.batch.set(detail, false);
+                }
+            }
+            return Ok(());
+        }
+        let triple = self.triple(row)?;
+        let from = self.batch.value(revision.id)?;
+        let mut name = Vec::new();
+        self.batch.value(row.g)?.canonical_bytes(&mut name);
+        triple.canonical_bytes(&mut name);
+        from.canonical_bytes(&mut name);
+        let hash = blake3::hash(&name).to_hex();
+        let subject = iri(&format!("{}{}", vocab::REIFIER_PREFIX, &hash[..32]));
+        let activity = self.activity.clone();
+        self.note(row.g, &subject, vocab::RDF_REIFIES, &triple)?;
+        self.note(row.g, &subject, vocab::VALID_FROM, &from)?;
+        self.note(row.g, &subject, vocab::PROV_GENERATED_BY, &activity)
+    }
+
+    /// Adds a triple about a reifier to the graph of its triple.
+    fn note(&mut self, g: NodeId, s: &TermValue, p: &str, o: &TermValue) -> Result<(), StoreError> {
+        let row = self.batch.row(g, s, &iri(p), o)?;
+        debug_assert_eq!(row.target.is_some(), row.p == REIFIES);
+        self.batch.set(row, true);
+        Ok(())
     }
 }

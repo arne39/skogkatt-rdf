@@ -11,10 +11,12 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 blake3 = "1"
 fjall = "3.1"
+jiff = "1.1"
 purrdf = "=5.1.3"
 purrdf-core = "=5.1.3"
 tempfile = "3"
 thiserror = "2"
+uuid = { version = "1.30", features = ["v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -5,3 +5,4 @@
 
 pub mod inference;
 pub mod store;
+pub mod vocab;

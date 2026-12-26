@@ -7,7 +7,7 @@ use purrdf::{RdfDataset, parse_dataset};
 
 pub const PREFIXES: &str = r#"
 PREFIX ex: <http://example.org/>
-PREFIX sk: <https://example.org/skogkatt#>
+PREFIX sk: <https://w3id.org/skogkatt-rdf#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX pav: <http://purl.org/pav/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>

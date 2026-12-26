@@ -3,7 +3,15 @@
 //! All triples live in named graphs. Reading happens on a [`Snapshot`], which
 //! purrdf can query directly. Writing happens in a [`Transaction`], one at a
 //! time.
+//!
+//! An object with the type `sk:RevisionedObject` has a history. Its first
+//! change opens a revision, which collects all further changes until
+//! [`Store::publish`] fixes it. Every triple of the object has a reifier that
+//! names the revision it is valid from and, once removed, the revision it is
+//! valid until.
 
+mod batch;
+mod blank;
 mod snapshot;
 mod term;
 mod transaction;
@@ -12,17 +20,28 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
-use purrdf::TermValue;
+use purrdf::{RdfDataset, TermValue};
 
+use crate::vocab::RDF_REIFIES;
+use batch::Batch;
+
+pub use batch::Summary;
 pub use snapshot::{QueryResult, Snapshot};
 pub use term::{NodeId, StoredTerm};
-pub use transaction::{Summary, Transaction};
+pub use transaction::Transaction;
 
 /// Graphs whose IRI starts like this hold derived triples. They are visible
 /// only when a query names them.
 pub const INFERRED_PREFIX: &str = "urn:inferred:";
+/// The graph with the conclusions of OWL-RL.
+pub const OWL_GRAPH: &str = "urn:inferred:owl";
+/// The graph with the conclusions of the SHACL rules.
+pub const SHACL_GRAPH: &str = "urn:inferred:shacl";
 
-const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
+/// Graphs whose IRI starts like this are written by the store only.
+pub const MANAGED_PREFIX: &str = "urn:sk:";
+/// The graph with all revisions and transactions.
+pub const REVISIONS_GRAPH: &str = "urn:sk:revisions";
 
 /// The id of `rdf:reifies`, the first term of every store.
 const REIFIES: NodeId = NodeId(1);
@@ -70,6 +89,22 @@ pub enum StoreError {
     /// Blank nodes have no identity outside their document.
     #[error("blank node _:{0} cannot be stored, use an IRI instead")]
     BlankNode(String),
+    /// Only the store itself may write this.
+    #[error("{0} is managed by the store")]
+    Managed(String),
+    /// A part must belong to exactly one object.
+    #[error("{part} is a part of both {first} and {second}")]
+    SharedPart {
+        /// The part.
+        part: String,
+        /// One of its objects.
+        first: String,
+        /// Another one.
+        second: String,
+    },
+    /// Only an open revision can be published.
+    #[error("{0} has no open revision")]
+    NothingToPublish(String),
     /// The data is not valid RDF for this store.
     #[error("{0}")]
     Invalid(String),
@@ -191,18 +226,70 @@ impl Store {
         Ok(Snapshot::new(self.db.snapshot(), self.keyspaces.clone())?)
     }
 
-    /// Starts a transaction. Waits until no other transaction is open.
+    /// Starts a transaction in the name of `author`, an IRI. Waits until no
+    /// other transaction is open.
     ///
     /// # Errors
     ///
-    /// Fails if the list of graphs cannot be read.
-    pub fn transaction(&self) -> Result<Transaction<'_>, StoreError> {
+    /// Fails if `author` is not an IRI or the store cannot be read.
+    pub fn transaction(
+        &self,
+        author: &str,
+        reason: Option<&str>,
+    ) -> Result<Transaction<'_>, StoreError> {
+        Transaction::new(self.batch()?, author, reason)
+    }
+
+    /// Publishes the open revisions of `objects` together. They never change
+    /// again; the next change to an object opens a new revision.
+    ///
+    /// # Errors
+    ///
+    /// Fails if one of the objects has no open revision. Nothing is published
+    /// then.
+    pub fn publish(
+        &self,
+        objects: &[&str],
+        author: &str,
+        reason: Option<&str>,
+    ) -> Result<(), StoreError> {
+        transaction::publish(self.batch()?, objects, author, reason)
+    }
+
+    /// Exchanges both inferred graphs in one step.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the store cannot be read or written. The old graphs stay then.
+    pub fn replace_inferred(
+        &self,
+        owl: &RdfDataset,
+        shacl: &RdfDataset,
+    ) -> Result<Summary, StoreError> {
+        let mut batch = self.batch()?;
+        for (iri, data) in [(OWL_GRAPH, owl), (SHACL_GRAPH, shacl)] {
+            let graph = batch.intern_graph(iri)?;
+            for row in batch.stored_in(graph)? {
+                batch.set(row, false);
+            }
+            for (row, _) in batch.read(iri, data)? {
+                batch.set(row, true);
+            }
+        }
+        batch.commit()
+    }
+
+    fn batch(&self) -> Result<Batch<'_>, StoreError> {
         // The counter is only changed after a successful commit, so it is
         // still right after a panic in another transaction.
         let next_id = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(Transaction::new(self, next_id, self.snapshot()?))
+        Ok(Batch::new(self, next_id, self.snapshot()?))
     }
+}
+
+fn invalid(error: impl std::fmt::Display) -> StoreError {
+    StoreError::Invalid(error.to_string())
 }
