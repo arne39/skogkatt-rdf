@@ -12,6 +12,8 @@ fjall.workspace = true
 jiff.workspace = true
 purrdf.workspace = true
 purrdf-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 

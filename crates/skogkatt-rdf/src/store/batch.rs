@@ -8,7 +8,10 @@ use purrdf::{DatasetView, GraphMatch, RdfDataset, TermBox, TermId, TermRef, Term
 use purrdf_core::dataset_view::TermGuard;
 
 use super::term::{self, NodeId, StoredTerm};
-use super::{INFERRED_PREFIX, REIFIES, ReadError, Snapshot, Store, StoreError, blank};
+use super::{
+    INFERENCE_KEY, INFERRED_PREFIX, REIFIES, ReadError, Snapshot, Store, StoreError, VERSION_KEY,
+    blank,
+};
 use crate::vocab;
 
 /// How many triples a commit changed.
@@ -42,6 +45,8 @@ pub(super) struct Batch<'a> {
     new_terms: Vec<Arc<[u8]>>,
     /// Whether each touched row is present afterwards.
     rows: HashMap<Row, bool>,
+    /// Whether the commit changes explicit data.
+    explicit: bool,
 }
 
 /// One triple in one graph.
@@ -69,6 +74,17 @@ impl<'a> Batch<'a> {
             new_ids: HashMap::new(),
             new_terms: Vec::new(),
             rows: HashMap::new(),
+            explicit: true,
+        }
+    }
+
+    /// Stores what is known about the inferred graphs. The explicit data keeps
+    /// its version.
+    pub fn record_inference(&mut self, record: Option<&[u8]>) {
+        self.explicit = false;
+        if let Some(record) = record {
+            self.batch
+                .insert(&self.store.keyspaces.meta, INFERENCE_KEY, record);
         }
     }
 
@@ -252,8 +268,20 @@ impl<'a> Batch<'a> {
         }
         let next_id = *self.next_id + self.new_terms.len() as u64;
         self.batch.insert(&k.meta, "next_id", next_id.to_be_bytes());
+        let explicit = self.explicit && !changes.is_empty();
+        if explicit {
+            let version = self.before.version()? + 1;
+            self.batch
+                .insert(&k.meta, VERSION_KEY, version.to_be_bytes());
+        }
         self.batch.commit()?;
         *self.next_id = next_id;
+        let store = self.store;
+        // Releases the right to write.
+        drop(self.next_id);
+        if explicit && let Some(changed) = store.on_change.get() {
+            changed();
+        }
         Ok(Summary::of(&changes))
     }
 

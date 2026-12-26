@@ -43,6 +43,34 @@ pub struct Diff {
     pub added: Vec<Statement>,
 }
 
+/// Who changed something, when and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    /// The IRI of the transaction.
+    pub iri: String,
+    /// The IRI of the author.
+    pub author: String,
+    /// The end of the transaction, as `xsd:dateTime`.
+    pub time: String,
+    /// What the author gave as reason.
+    pub reason: Option<String>,
+}
+
+/// A period in which an object had a triple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The IRI that stands for the triple in this period.
+    pub reifier: String,
+    /// The first revision with the triple.
+    pub valid_from: String,
+    /// The first revision without the triple.
+    pub valid_until: Option<String>,
+    /// The transaction that added the triple.
+    pub added: Activity,
+    /// The transaction that removed the triple.
+    pub removed: Option<Activity>,
+}
+
 /// A revision as it is stored.
 pub(super) struct StoredRevision {
     pub id: NodeId,
@@ -83,6 +111,118 @@ impl Snapshot {
     pub fn state(&self, object: &str, number: u64) -> Result<Vec<Statement>, StoreError> {
         let rows = self.rows_at(object, number)?;
         self.statements(&rows)
+    }
+
+    /// The number and the triples of the last published revision of `object`,
+    /// each as in [`Snapshot::state`]. `None` if nothing was published yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the store cannot be read.
+    pub fn published_state(
+        &self,
+        object: &str,
+    ) -> Result<Option<(u64, Vec<Statement>)>, StoreError> {
+        let revisions = self.revisions(object)?;
+        match revisions.iter().rfind(|revision| revision.published) {
+            Some(revision) => Ok(Some((
+                revision.number,
+                self.state(object, revision.number)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// Who added a triple of a revisioned object to `graph`, and who removed
+    /// it. There is one entry for each time it was added, oldest first, and
+    /// none if the triple has no history.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the store cannot be read.
+    pub fn origins(
+        &self,
+        graph: &str,
+        s: &TermValue,
+        p: &TermValue,
+        o: &TermValue,
+    ) -> Result<Vec<Origin>, StoreError> {
+        let triple = TermValue::Triple {
+            s: TermBox::new(s.clone()),
+            p: TermBox::new(p.clone()),
+            o: TermBox::new(o.clone()),
+        };
+        let ids = (
+            self.find_iri(graph)?,
+            self.id_of(&triple)?,
+            self.find_iri(vocab::VALID_FROM)?,
+        );
+        let (Some(graph), Some(triple), Some(from)) = ids else {
+            return Ok(Vec::new());
+        };
+        let mut origins = Vec::new();
+        for quad in self.reifier_quads_for_target(triple, GraphMatch::Named(graph)) {
+            // Reifiers without a first revision are not from the store.
+            let Some(&from) = self.objects(quad.s, from, graph)?.first() else {
+                continue;
+            };
+            let added = self
+                .activity(quad.s, vocab::PROV_GENERATED_BY, graph)?
+                .ok_or(ReadError::Corrupt("origin of a triple"))?;
+            let until = match self.find_iri(vocab::VALID_UNTIL)? {
+                Some(until) => self.objects(quad.s, until, graph)?.first().copied(),
+                None => None,
+            };
+            origins.push(Origin {
+                reifier: self.iri(quad.s)?,
+                valid_from: self.iri(from)?,
+                valid_until: until.map(|until| self.iri(until)).transpose()?,
+                added,
+                removed: self.activity(quad.s, vocab::PROV_INVALIDATED_BY, graph)?,
+            });
+        }
+        self.check()?;
+        // The names of activities grow with time.
+        origins.sort_unstable_by(|a, b| a.added.iri.cmp(&b.added.iri));
+        Ok(origins)
+    }
+
+    /// The transaction that `reifier` names with the property `p`.
+    fn activity(
+        &self,
+        reifier: NodeId,
+        p: &str,
+        graph: NodeId,
+    ) -> Result<Option<Activity>, StoreError> {
+        let ids = (self.find_iri(p)?, self.find_iri(REVISIONS_GRAPH)?);
+        let (Some(p), Some(revisions)) = ids else {
+            return Ok(None);
+        };
+        let Some(&activity) = self.objects(reifier, p, graph)?.first() else {
+            return Ok(None);
+        };
+        let text = |p: &str| -> Result<Option<String>, StoreError> {
+            let Some(p) = self.find_iri(p)? else {
+                return Ok(None);
+            };
+            let Some(&value) = self.objects(activity, p, revisions)?.first() else {
+                return Ok(None);
+            };
+            Ok(match self.value(value)? {
+                TermValue::Iri(text)
+                | TermValue::Literal {
+                    lexical_form: text, ..
+                } => Some(text),
+                _ => None,
+            })
+        };
+        let missing = || ReadError::Corrupt("transaction");
+        Ok(Some(Activity {
+            iri: self.iri(activity)?,
+            author: text(vocab::PROV_ASSOCIATED_WITH)?.ok_or_else(missing)?,
+            time: text(vocab::PROV_ENDED_AT)?.ok_or_else(missing)?,
+            reason: text(vocab::RDFS_COMMENT)?,
+        }))
     }
 
     /// Compares two revisions of `object`, each as in [`Snapshot::state`].
@@ -293,7 +433,7 @@ impl Snapshot {
         value.map_err(invalid)
     }
 
-    fn iri(&self, id: NodeId) -> Result<String, StoreError> {
+    pub(super) fn iri(&self, id: NodeId) -> Result<String, StoreError> {
         match self.read_term(id)?.term() {
             TermRef::Iri(iri) => Ok(iri.to_owned()),
             _ => Err(ReadError::Corrupt("IRI").into()),

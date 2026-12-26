@@ -18,7 +18,7 @@ mod term;
 mod transaction;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
 use purrdf::{RdfDataset, TermValue};
@@ -27,7 +27,7 @@ use crate::vocab::RDF_REIFIES;
 use batch::Batch;
 
 pub use batch::Summary;
-pub use history::{Diff, Revision, Statement};
+pub use history::{Activity, Diff, Origin, Revision, Statement};
 pub use snapshot::{QueryResult, Snapshot};
 pub use term::{NodeId, StoredTerm};
 pub use transaction::Transaction;
@@ -44,6 +44,14 @@ pub const SHACL_GRAPH: &str = "urn:inferred:shacl";
 pub const MANAGED_PREFIX: &str = "urn:sk:";
 /// The graph with all revisions and transactions.
 pub const REVISIONS_GRAPH: &str = "urn:sk:revisions";
+
+/// The graph with the part properties that [`Store::declare_parts`] received.
+pub const PARTS_GRAPH: &str = "urn:sk:parts";
+
+/// Counts the changes to explicit data.
+const VERSION_KEY: &str = "version";
+/// What is known about the inferred graphs.
+const INFERENCE_KEY: &str = "inference";
 
 /// The id of `rdf:reifies`, the first term of every store.
 const REIFIES: NodeId = NodeId(1);
@@ -118,6 +126,9 @@ pub enum StoreError {
     /// The data is not valid RDF for this store.
     #[error("{0}")]
     Invalid(String),
+    /// The query took longer than allowed.
+    #[error("the query took too long")]
+    Timeout,
     /// The query is invalid or could not be evaluated.
     #[error("query: {0}")]
     Query(String),
@@ -156,6 +167,8 @@ pub struct Store {
     keyspaces: Keyspaces,
     /// The next free term id. Holding the lock is the right to write.
     writer: Mutex<u64>,
+    /// Called after every change to explicit data.
+    on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Store {
@@ -224,6 +237,7 @@ impl Store {
             db,
             keyspaces,
             writer: Mutex::new(next_id),
+            on_change: OnceLock::new(),
         })
     }
 
@@ -266,6 +280,43 @@ impl Store {
         transaction::publish(self.batch()?, objects, author, reason)
     }
 
+    /// Declares exactly `properties` as part properties, in addition to those
+    /// that the data graphs declare. This is for an ontology that is not in the
+    /// store itself.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a part would belong to several objects, or if the store cannot
+    /// be read or written.
+    pub fn declare_parts(
+        &self,
+        properties: &[&str],
+        author: &str,
+        reason: Option<&str>,
+    ) -> Result<Summary, StoreError> {
+        let mut transaction = self.transaction(author, reason)?;
+        transaction.declare_parts(properties)?;
+        transaction.commit()
+    }
+
+    /// Fills an empty store with exported graphs, including their history.
+    pub(crate) fn fill(&self, graphs: &[(String, Arc<RdfDataset>)]) -> Result<(), StoreError> {
+        let mut batch = self.batch()?;
+        for (iri, data) in graphs {
+            for (row, _) in batch.read(iri, data)? {
+                batch.set(row, true);
+            }
+        }
+        batch.commit()?;
+        Ok(())
+    }
+
+    /// Sets the function that is called after every change to explicit data.
+    /// Only the first call has an effect.
+    pub(crate) fn notify(&self, changed: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_change.set(Box::new(changed));
+    }
+
     /// Exchanges both inferred graphs in one step.
     ///
     /// # Errors
@@ -276,8 +327,20 @@ impl Store {
         owl: &RdfDataset,
         shacl: &RdfDataset,
     ) -> Result<Summary, StoreError> {
+        self.finish_inference(Some((owl, shacl)), None)
+    }
+
+    /// Exchanges the inferred graphs, if there are new ones, and stores a
+    /// record about them in the same step.
+    pub(crate) fn finish_inference(
+        &self,
+        graphs: Option<(&RdfDataset, &RdfDataset)>,
+        record: Option<&[u8]>,
+    ) -> Result<Summary, StoreError> {
         let mut batch = self.batch()?;
-        for (iri, data) in [(OWL_GRAPH, owl), (SHACL_GRAPH, shacl)] {
+        batch.record_inference(record);
+        let graphs = graphs.map(|(owl, shacl)| [(OWL_GRAPH, owl), (SHACL_GRAPH, shacl)]);
+        for (iri, data) in graphs.into_iter().flatten() {
             let graph = batch.intern_graph(iri)?;
             for row in batch.stored_in(graph)? {
                 batch.set(row, false);

@@ -1,10 +1,13 @@
 //! Reading: the view that purrdf queries.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use fjall::{Keyspace, Readable};
-pub use purrdf::sparql::RetainedSparqlResult as QueryResult;
-use purrdf::sparql::{NativeSparqlEngine, QueryOptions};
+pub use purrdf::SparqlResult as QueryResult;
+use purrdf::sparql::{
+    GovernedOutcome, NativeSparqlEngine, QueryGovernors, QueryOptions, WallDeadline,
+};
 use purrdf::{
     DatasetView, FallibleDatasetView, GraphMatch, QuadIds, RdfDataset, RdfDatasetBuilder,
     RdfStoreCapabilities, SparqlRequest, TermId, TermRef, TermValue, ViewOperationStatus,
@@ -12,7 +15,7 @@ use purrdf::{
 use purrdf_core::dataset_view::{StatementIndexSupport, TermGuard};
 
 use super::term::{self, NodeId, StoredTerm};
-use super::{Keyspaces, REIFIES, ReadError, StoreError, invalid};
+use super::{INFERENCE_KEY, Keyspaces, REIFIES, ReadError, StoreError, VERSION_KEY, invalid};
 
 type Quad = QuadIds<NodeId>;
 type Match = GraphMatch<NodeId>;
@@ -53,18 +56,80 @@ impl Snapshot {
     ///
     /// Fails if the query is invalid or the store cannot be read.
     pub fn query(&self, sparql: &str) -> Result<QueryResult, StoreError> {
+        self.run(sparql, &QueryGovernors::UNBOUNDED)
+    }
+
+    /// Runs a SPARQL query like [`Snapshot::query`], but gives up after
+    /// `limit`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snapshot::query`], and [`StoreError::Timeout`].
+    pub fn query_within(&self, sparql: &str, limit: Duration) -> Result<QueryResult, StoreError> {
+        let deadline = Arc::new(WallDeadline::after(limit));
+        self.run(
+            sparql,
+            &QueryGovernors::UNBOUNDED.with_stop_signal(deadline),
+        )
+    }
+
+    fn run(&self, sparql: &str, governors: &QueryGovernors) -> Result<QueryResult, StoreError> {
         let request = SparqlRequest {
             query: sparql,
             base_iri: None,
             substitutions: &[],
         };
-        NativeSparqlEngine::new()
-            .query_fallible_view(self, request, &QueryOptions::EMPTY)
-            .map(|complete| complete.result)
-            .map_err(|error| match self.failure.get() {
-                Some(failure) => failure.clone().into(),
-                None => StoreError::Query(error.to_string()),
-            })
+        let engine = NativeSparqlEngine::new();
+        let outcome = engine.query_governed_view(self, request, &QueryOptions::EMPTY, governors);
+        self.check()?;
+        match outcome {
+            Ok(GovernedOutcome::Complete { result, .. }) => Ok(result),
+            Ok(GovernedOutcome::BudgetExhausted(_)) => Err(StoreError::Timeout),
+            Err(error) => Err(StoreError::Query(error.to_string())),
+        }
+    }
+
+    /// Counts the changes to the explicit data. It is 0 for a new store and
+    /// grows with every transaction that changes something.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the store cannot be read.
+    pub fn version(&self) -> Result<u64, StoreError> {
+        let version = self
+            .inner
+            .get(&self.keyspaces.meta, VERSION_KEY)
+            .map_err(ReadError::from)?;
+        match version {
+            Some(bytes) => Ok(NodeId::from_bytes(&bytes)?.0),
+            None => Ok(0),
+        }
+    }
+
+    /// What [`super::Store::finish_inference`] recorded last.
+    pub(crate) fn inference_record(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let record = self
+            .inner
+            .get(&self.keyspaces.meta, INFERENCE_KEY)
+            .map_err(ReadError::from)?;
+        Ok(record.map(|bytes| bytes.to_vec()))
+    }
+
+    /// The IRIs of all graphs except the inferred ones, sorted. It includes the
+    /// graph with the revisions and graphs that became empty.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the store cannot be read.
+    pub fn explicit_graphs(&self) -> Result<Vec<String>, StoreError> {
+        let mut iris = self
+            .graphs
+            .iter()
+            .filter(|(_, inferred)| !inferred)
+            .map(|(id, _)| self.iri(*id))
+            .collect::<Result<Vec<_>, _>>()?;
+        iris.sort_unstable();
+        Ok(iris)
     }
 
     /// Copies the default graph into memory, as input for the inference.

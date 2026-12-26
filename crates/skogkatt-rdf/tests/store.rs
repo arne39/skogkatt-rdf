@@ -166,7 +166,11 @@ fn lines(solutions: Solutions<'_>, answer: Option<bool>) -> Vec<String> {
 }
 
 fn sorted(result: &QueryResult) -> Vec<String> {
-    lines(result.solutions(), result.boolean())
+    let answer = match result {
+        QueryResult::Boolean(answer) => Some(*answer),
+        _ => None,
+    };
+    lines(result.solutions(), answer)
 }
 
 fn select(store: &Store, query: &str) -> Vec<String> {

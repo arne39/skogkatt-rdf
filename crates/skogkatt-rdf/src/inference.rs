@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use purrdf::entail::{Materialization, materialize};
+use purrdf::entail::{EntailError, Materialization, materialize};
 use purrdf::shapes::rules::{RuleOptions, RuleSource, run_rules_with_options};
 use purrdf::shapes::shapes::Shapes;
 use purrdf::{DatasetView, GraphMatch, RdfDataset, RdfDatasetBuilder, TermId, TermRef};
@@ -32,7 +32,10 @@ const TRIVIALLY_REFLEXIVE: [&str; 5] = [
 /// Why no new inferred graphs exist. The caller keeps the previous ones.
 #[derive(Debug, thiserror::Error)]
 pub enum InferenceError {
-    /// OWL-RL failed, for example because the data contradicts the ontology.
+    /// The data contradicts the ontology.
+    #[error("contradiction: {0}")]
+    Contradiction(String),
+    /// OWL-RL failed for another reason.
     #[error("OWL-RL: {0}")]
     Owl(String),
     /// A SHACL rule failed.
@@ -134,7 +137,10 @@ pub fn infer(
 fn close(data: &RdfDataset) -> Result<Arc<RdfDataset>, InferenceError> {
     materialize(data, Materialization::OwlRl)
         .map(|(closure, _report)| closure)
-        .map_err(|error| InferenceError::Owl(error.to_string()))
+        .map_err(|error| match error {
+            EntailError::Inconsistent(_) => InferenceError::Contradiction(error.to_string()),
+            _ => InferenceError::Owl(error.to_string()),
+        })
 }
 
 /// The OWL-RL conclusions from `data` that are neither in `data` nor in `known`.

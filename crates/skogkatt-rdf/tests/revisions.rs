@@ -33,7 +33,7 @@ fn select(store: &Store, query: &str) -> Vec<String> {
         .unwrap()
         .query(&format!("{PREFIXES}{query}"))
         .unwrap_or_else(|error| panic!("{query}: {error}"));
-    if let Some(answer) = result.boolean() {
+    if let purrdf::SparqlResult::Boolean(answer) = result {
         return vec![answer.to_string()];
     }
     let (_, rows) = result.solutions().unwrap();

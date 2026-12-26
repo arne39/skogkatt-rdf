@@ -8,7 +8,8 @@ use super::batch::{Batch, Row, Summary, is_history};
 use super::history::StoredRevision;
 use super::term::NodeId;
 use super::{
-    INFERRED_PREFIX, MANAGED_PREFIX, REIFIES, REVISIONS_GRAPH, ReadError, StoreError, invalid,
+    INFERRED_PREFIX, MANAGED_PREFIX, PARTS_GRAPH, REIFIES, REVISIONS_GRAPH, ReadError, StoreError,
+    invalid,
 };
 use crate::vocab;
 
@@ -106,6 +107,93 @@ impl<'a> Transaction<'a> {
                     self.batch.iri(row.p)?
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Removes the triples of `data` from the graph `graph`. Triples that are
+    /// not there are ignored. Blank nodes stand for the IRIs that
+    /// [`Transaction::load`] gives to the same description.
+    ///
+    /// # Errors
+    ///
+    /// Fails on invalid IRIs, and if `data` has named graphs or contains
+    /// history.
+    pub fn unload(&mut self, graph: &str, data: &RdfDataset) -> Result<(), StoreError> {
+        check_graph(graph)?;
+        for (row, history) in self.batch.read(graph, data)? {
+            if history {
+                return Err(StoreError::Managed(format!(
+                    "the history <{}> <{}>",
+                    self.batch.iri(row.s)?,
+                    self.batch.iri(row.p)?
+                )));
+            }
+            self.batch.set(row, false);
+        }
+        Ok(())
+    }
+
+    /// Makes the triples about `object` and its parts in the graph `graph`
+    /// equal to `data`. Only the differences are written. Other graphs stay as
+    /// they are, and so do parts that are revisioned objects themselves.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::load`], and if `data` describes anything other than
+    /// the object and its parts.
+    pub fn replace_object(
+        &mut self,
+        graph: &str,
+        object: &str,
+        data: &RdfDataset,
+    ) -> Result<(), StoreError> {
+        check_graph(graph)?;
+        let g = self.batch.intern_graph(graph)?;
+        let object = self.batch.intern(&iri(object))?;
+        let terms = Terms::new(&mut self.batch)?;
+        let changes = self.batch.changes()?;
+        let view = View::new(&self.batch, &terms, &changes)?;
+        let mut obsolete = Vec::new();
+        for node in view.with_parts(object)? {
+            obsolete.extend(view.rows(Some(node), None, None, true)?);
+        }
+        for row in obsolete.into_iter().filter(|row| row.g == g) {
+            self.batch.set(row, false);
+        }
+        self.load(graph, data)?;
+
+        let described: BTreeSet<NodeId> = self
+            .batch
+            .read(graph, data)?
+            .into_iter()
+            .filter(|(_, history)| !history)
+            .map(|(row, _)| row.s)
+            .collect();
+        let changes = self.batch.changes()?;
+        let nodes = View::new(&self.batch, &terms, &changes)?.with_parts(object)?;
+        if let Some(other) = described.difference(&nodes).next() {
+            return Err(invalid(format!(
+                "<{}> is neither <{}> nor one of its parts",
+                self.batch.iri(*other)?,
+                self.batch.iri(object)?
+            )));
+        }
+        Ok(())
+    }
+
+    /// See [`super::Store::declare_parts`].
+    pub(super) fn declare_parts(&mut self, properties: &[&str]) -> Result<(), StoreError> {
+        let g = self.batch.intern_graph(PARTS_GRAPH)?;
+        let (p, o) = (iri(vocab::RDF_TYPE), iri(vocab::PART_PROPERTY));
+        for row in self.batch.stored_in(g)? {
+            if self.batch.iri(row.p)? == vocab::RDF_TYPE {
+                self.batch.set(row, false);
+            }
+        }
+        for property in properties {
+            let row = self.batch.row(g, &iri(property), &p, &o)?;
+            self.batch.set(row, true);
         }
         Ok(())
     }
@@ -314,6 +402,21 @@ struct Terms {
     revisions: NodeId,
 }
 
+impl Terms {
+    fn new(batch: &mut Batch<'_>) -> Result<Self, StoreError> {
+        let mut id = |term| batch.intern(&iri(term));
+        Ok(Self {
+            rdf_type: id(vocab::RDF_TYPE)?,
+            revisioned: id(vocab::REVISIONED_OBJECT)?,
+            part_property: id(vocab::PART_PROPERTY)?,
+            valid_from: id(vocab::VALID_FROM)?,
+            valid_until: id(vocab::VALID_UNTIL)?,
+            invalidated_by: id(vocab::PROV_INVALIDATED_BY)?,
+            revisions: batch.intern_graph(REVISIONS_GRAPH)?,
+        })
+    }
+}
+
 /// The triples of one object that a transaction ends and begins.
 #[derive(Default)]
 struct Events {
@@ -493,6 +596,27 @@ impl<'v, 'a> View<'v, 'a> {
         self.links(after, |property| (Some(node), property, None), |row| row.o)
     }
 
+    /// `object` and all its parts after the changes, without those that are
+    /// revisioned objects themselves.
+    fn with_parts(&self, object: NodeId) -> Result<BTreeSet<NodeId>, StoreError> {
+        let mut nodes = BTreeSet::from([object]);
+        let mut queue = vec![object];
+        while let Some(node) = queue.pop() {
+            for part in self.children(node, true)? {
+                if !nodes.contains(&part) && !self.is_revisioned(part, true)? {
+                    nodes.insert(part);
+                    queue.push(part);
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
+    fn is_revisioned(&self, node: NodeId, after: bool) -> Result<bool, StoreError> {
+        let (p, o) = (self.terms.rdf_type, self.terms.revisioned);
+        Ok(!self.rows(Some(node), Some(p), Some(o), after)?.is_empty())
+    }
+
     /// The nodes that have `node` as a part.
     fn parents(&self, node: NodeId, after: bool) -> Result<Vec<NodeId>, StoreError> {
         self.links(after, |property| (None, property, Some(node)), |row| row.s)
@@ -529,13 +653,7 @@ impl<'v, 'a> View<'v, 'a> {
         let mut seen = HashSet::from([node]);
         let mut queue = vec![node];
         while let Some(next) = queue.pop() {
-            let typed = self.rows(
-                Some(next),
-                Some(self.terms.rdf_type),
-                Some(self.terms.revisioned),
-                after,
-            )?;
-            if typed.is_empty() {
+            if !self.is_revisioned(next, after)? {
                 for parent in self.parents(next, after)? {
                     if seen.insert(parent) {
                         queue.push(parent);
@@ -574,16 +692,7 @@ impl<'b, 'a> Writer<'b, 'a> {
         author: &str,
         reason: Option<&str>,
     ) -> Result<Self, StoreError> {
-        let mut id = |term| batch.intern(&iri(term));
-        let terms = Terms {
-            rdf_type: id(vocab::RDF_TYPE)?,
-            revisioned: id(vocab::REVISIONED_OBJECT)?,
-            part_property: id(vocab::PART_PROPERTY)?,
-            valid_from: id(vocab::VALID_FROM)?,
-            valid_until: id(vocab::VALID_UNTIL)?,
-            invalidated_by: id(vocab::PROV_INVALIDATED_BY)?,
-            revisions: batch.intern_graph(REVISIONS_GRAPH)?,
-        };
+        let terms = Terms::new(batch)?;
         let activity = format!("{}{}", vocab::TRANSACTION_PREFIX, uuid::Uuid::now_v7());
         let time = jiff::Timestamp::now().to_string();
         let mut writer = Self {
