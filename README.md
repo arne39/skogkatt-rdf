@@ -84,3 +84,7 @@ purrdf's own dataset in memory.
 | One site with a filter, 33 results | 6.0 ms | 0.8 ms |
 | Average over all pumps | 69 ms | 6 ms |
 | Count all triples | 576 ms | 90 ms |
+
+## License
+
+MIT or Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.
