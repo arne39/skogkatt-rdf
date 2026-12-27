@@ -62,6 +62,8 @@ let status = service.infer_now()?;
   creates a new store from them, including the history. Do not edit the files: a
   rebuild refuses files that differ from the export. An export never overwrites the
   files of another store, so a lost store does not take its copy with it.
+  If you restore an older backup of a store, save the files first: the next export
+  brings them to the older state.
 - **Blank nodes** become IRIs starting with `urn:sk:node:`. They depend on the
   graph and on everything said about the connected blank nodes. If that changes,
   so do the IRIs.

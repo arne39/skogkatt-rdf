@@ -1,9 +1,10 @@
 //! The native part of the Python package. `python/skogkatt_rdf/__init__.py`
 //! turns its tuples into objects.
 
+use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use purrdf::{RdfDataset, RdfTextDirection, SparqlResult, TermBox, TermValue};
@@ -315,7 +316,37 @@ fn interrupted(last: &Mutex<Instant>, raised: &Mutex<Option<PyErr>>) -> bool {
     }
 }
 
+thread_local! {
+    /// The stores that calls on this thread are using. There can be several,
+    /// because signal handlers run during a query.
+    static IN_USE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct InUse;
+
+impl InUse {
+    fn start(store: usize) -> Self {
+        IN_USE.with_borrow_mut(|stores| stores.push(store));
+        Self
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        IN_USE.with_borrow_mut(Vec::pop);
+    }
+}
+
 impl NativeStore {
+    /// Whether this is a signal handler that interrupted a query of this store.
+    fn is_interrupted(&self) -> bool {
+        IN_USE.with_borrow(|stores| stores.contains(&self.address()))
+    }
+
+    fn address(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
     fn check_process(&self) -> PyResult<()> {
         if self.process == std::process::id() {
             return Ok(());
@@ -333,7 +364,18 @@ impl NativeStore {
     ) -> PyResult<T> {
         self.check_process()?;
         let result = py.detach(|| {
-            let service = self.service.read().unwrap_or_else(PoisonError::into_inner);
+            let service = if self.is_interrupted() {
+                // Waiting for a thread that closes the store would never end,
+                // because that one waits for the interrupted query.
+                match self.service.try_read() {
+                    Ok(service) => service,
+                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                    Err(TryLockError::WouldBlock) => return None,
+                }
+            } else {
+                self.service.read().unwrap_or_else(PoisonError::into_inner)
+            };
+            let _in_use = InUse::start(self.address());
             service.as_ref().map(work)
         });
         result
@@ -394,6 +436,11 @@ impl NativeStore {
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         self.check_process()?;
+        if self.is_interrupted() {
+            return Err(SkogkattError::new_err(
+                "a signal handler cannot close the store during a query, raise an exception instead",
+            ));
+        }
         py.detach(|| {
             let mut service = self.service.write().unwrap_or_else(PoisonError::into_inner);
             drop(service.take());

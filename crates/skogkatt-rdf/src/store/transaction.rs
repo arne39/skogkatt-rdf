@@ -259,10 +259,23 @@ impl<'a> Transaction<'a> {
         if view.is_revisioned(object, true)? {
             nodes = view.with_parts(object, |_| true)?;
         }
+        // Old parts come back if the restored links lead to them. Those that
+        // have an owner by now belong to another object.
+        let mut links: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for row in &wanted {
-            // Everything else that has an owner belongs to another object.
-            if !nodes.contains(&row.s) && view.owner(row.s, true)?.is_none() {
-                nodes.insert(row.s);
+            if view.is_part_property(row.p, true)? && view.can_be_part(row.o)? {
+                links.entry(row.s).or_default().push(row.o);
+            }
+        }
+        let mut seen = HashSet::from([object]);
+        let mut queue = vec![object];
+        while let Some(node) = queue.pop() {
+            for &part in links.get(&node).into_iter().flatten() {
+                let is_free = nodes.contains(&part) || view.owner(part, true)?.is_none();
+                if is_free && seen.insert(part) {
+                    nodes.insert(part);
+                    queue.push(part);
+                }
             }
         }
         let mut obsolete = Vec::new();
@@ -620,13 +633,21 @@ impl<'v, 'a> View<'v, 'a> {
         Ok(nodes)
     }
 
+    fn is_part_property(&self, node: NodeId, after: bool) -> Result<bool, StoreError> {
+        if !self.parts.contains(&node) {
+            return Ok(false);
+        }
+        let (p, o) = (self.terms.rdf_type, self.terms.part_property);
+        Ok(!self.rows(Some(node), Some(p), Some(o), after)?.is_empty())
+    }
+
     fn is_revisioned(&self, node: NodeId, after: bool) -> Result<bool, StoreError> {
         let (p, o) = (self.terms.rdf_type, self.terms.revisioned);
         Ok(!self.rows(Some(node), Some(p), Some(o), after)?.is_empty())
     }
 
     /// The nodes that have `node` as a part.
-    fn parents(&self, node: NodeId, after: bool) -> Result<Vec<NodeId>, StoreError> {
+    fn parents(&self, node: NodeId, after: bool) -> Result<BTreeSet<NodeId>, StoreError> {
         let links = self.links(after, |property| (None, property, Some(node)))?;
         Ok(links.iter().map(|row| row.s).collect())
     }
@@ -639,13 +660,7 @@ impl<'v, 'a> View<'v, 'a> {
     ) -> Result<Vec<Row>, StoreError> {
         let mut links = Vec::new();
         for &property in &self.parts {
-            let declared = self.rows(
-                Some(property),
-                Some(self.terms.rdf_type),
-                Some(self.terms.part_property),
-                after,
-            )?;
-            if !declared.is_empty() {
+            if self.is_part_property(property, after)? {
                 let (s, p, o) = pattern(Some(property));
                 links.extend(self.rows(s, p, o, after)?);
             }
@@ -717,6 +732,7 @@ impl<'b, 'a> Writer<'b, 'a> {
         author: &str,
         reason: Option<&str>,
     ) -> Result<Self, StoreError> {
+        batch.allow_history();
         let terms = Terms::new(batch)?;
         let activity = format!("{}{}", vocab::TRANSACTION_PREFIX, uuid::Uuid::now_v7());
         let time = jiff::Timestamp::now().to_string();

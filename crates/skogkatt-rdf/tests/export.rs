@@ -342,6 +342,19 @@ fn a_rebuild_refuses_other_files() {
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, text.replace("urn_g_plant", "../urn_g_plant")).unwrap();
     assert!(matches!(rebuild("a"), Some(ExportError::Manifest(_))));
+
+    // Files of another version or with a damaged manifest are not overwritten.
+    let other = filled(&dir.path().join("other"));
+    for bad in [
+        text.replace("\"format\": 2", "\"format\": 1"),
+        "{".to_owned(),
+    ] {
+        assert_ne!(bad, text);
+        fs::write(&manifest, bad).unwrap();
+        let result = export::write(&other.snapshot().unwrap(), &files);
+        assert!(matches!(result, Err(ExportError::Manifest(_))));
+        assert!(path.exists());
+    }
     fs::write(&manifest, text).unwrap();
     assert!(rebuild("a").is_none());
 }

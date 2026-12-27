@@ -225,6 +225,25 @@ def test_queries_can_be_interrupted(store):
     assert store.query("ASK { ?s ?p 7 }") is True
 
 
+def test_signal_handlers_can_use_the_store(store):
+    load(store, "".join(f"<urn:n{n}> <urn:v> {n} ." for n in range(300)))
+    answers = []
+
+    def handler(*_):
+        answers.append(store.query("ASK { ?s ?p 7 }"))
+        store.close()
+
+    previous = signal.signal(signal.SIGALRM, handler)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.3)
+        with pytest.raises(SkogkattError, match="signal handler"):
+            store.query(SLOW, timeout=30)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+    assert answers == [True]
+    assert store.query("ASK { ?s ?p 7 }") is True
+
+
 def test_closing_waits_for_other_threads(tmp_path):
     store = Store(tmp_path / "store", infer_after=None)
     load(store, "".join(f"<urn:n{n}> <urn:v> {n} ." for n in range(300)))

@@ -169,6 +169,14 @@ fn a_revert_leaves_other_objects_alone() {
     assert_eq!(snapshot.revisions(motor).unwrap().len(), 1);
     assert_eq!(state(&store, motor, 1).len(), 2);
 
+    // The motor drops the shaft, which then belongs to nobody.
+    change(&store, |tx| {
+        tx.unload(PLANT, &parse("ex:motor ex:hasPart ex:shaft ."))
+    })
+    .unwrap();
+    let reverted = change(&store, |tx| tx.revert(P1, 1)).unwrap();
+    assert_eq!(reverted, Summary::default());
+
     // Parts from the same transaction disappear completely.
     change(&store, |tx| {
         let gear = "ex:p1 ex:hasPart ex:gear . ex:gear ex:kw 1 .";
@@ -217,7 +225,7 @@ fn terms_without_a_turtle_form_are_refused() {
         *direction = Some(RdfTextDirection::Rtl);
     }
     let mut deep = iri("o");
-    for _ in 0..33 {
+    for _ in 0..32 {
         deep = triple(iri("s"), iri("p"), deep);
     }
     let bad = [
@@ -233,9 +241,14 @@ fn terms_without_a_turtle_form_are_refused() {
         triple(triple(iri("s"), iri("p"), iri("o")), iri("p"), iri("o")),
         triple(iri("s"), iri("p"), literal(&lang_string, None)),
         TermValue::Iri("http://example.org/a b".to_owned()),
-        deep,
+        deep.clone(),
     ];
     let (_dir, store) = store(PUMP, &[]);
+    // The reifier of this value contains the refused term.
+    let TermValue::Triple { o, .. } = &deep else {
+        unreachable!()
+    };
+    change(&store, |tx| tx.add(PLANT, &iri("p1"), &iri("p"), o)).unwrap();
     for term in bad {
         for p in [iri("p"), TermValue::Iri(format!("{RDF}reifies"))] {
             let result = change(&store, |tx| tx.add(PLANT, &iri("s"), &p, &term));
@@ -291,6 +304,7 @@ fn many_graphs_and_long_lists_stay_fast() {
         for n in 0..3000 {
             list += &format!("ex:l{n} rdf:rest ex:l{} .", n + 1);
         }
+        tx.load(PLACES, &parse(&list))?;
         tx.load(PLANT, &parse(&list))
     })
     .unwrap();
@@ -304,7 +318,7 @@ fn many_graphs_and_long_lists_stay_fast() {
             8
         );
     }
-    assert_eq!(state(&store, "http://example.org/l0", 1).len(), 3000);
+    assert_eq!(state(&store, "http://example.org/l0", 1).len(), 6000);
     let elapsed = start.elapsed();
     assert!(elapsed.as_secs() < 20, "{elapsed:?}");
 }

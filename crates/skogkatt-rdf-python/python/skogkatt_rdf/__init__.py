@@ -529,7 +529,11 @@ class Store:
         NativeStore.rebuild(fspath(path), fspath(export_directory))
 
     def close(self) -> None:
-        """Closes the store. Waits until other threads no longer use it."""
+        """Closes the store. Waits until other threads no longer use it.
+
+        A signal handler that interrupted a query cannot close the store. If it
+        raises an exception instead, the query ends with it.
+        """
         self._native.close()
 
     def __enter__(self) -> Store:

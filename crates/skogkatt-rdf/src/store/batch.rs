@@ -50,6 +50,8 @@ pub(super) struct Batch<'a> {
     explicit: bool,
     /// The name of the state after the commit, if it already has one.
     state: Option<String>,
+    /// How deep new triple terms may be nested.
+    nesting: usize,
 }
 
 /// One triple in one graph.
@@ -79,7 +81,13 @@ impl<'a> Batch<'a> {
             rows: HashMap::new(),
             explicit: true,
             state: None,
+            nesting: NESTING,
         }
+    }
+
+    /// Accepts the triple terms of reifiers from now on.
+    pub fn allow_history(&mut self) {
+        self.nesting = NESTING + 1;
     }
 
     /// Makes the store the continuation of the exported store `id`, which had
@@ -87,6 +95,7 @@ impl<'a> Batch<'a> {
     pub fn continue_from(&mut self, id: &str, state: Option<&str>) {
         self.batch.insert(&self.store.keyspaces.meta, ID_KEY, id);
         self.state = state.map(str::to_owned);
+        self.allow_history();
     }
 
     /// Stores what is known about the inferred graphs. The explicit data keeps
@@ -370,6 +379,10 @@ impl<'a> Batch<'a> {
     /// The id of `term`, which is created if necessary.
     pub fn intern(&mut self, term: &TermValue) -> Result<NodeId, StoreError> {
         check_term(term)?;
+        if is_nested_deeper(term, self.nesting) {
+            let message = format!("triples are nested more than {NESTING} levels deep");
+            return Err(StoreError::Invalid(message));
+        }
         let encoded = term::encode(term, |inner| self.intern(inner).map(Some))?
             .expect("intern always returns an id");
         if let Some(id) = self.new_ids.get(encoded.as_slice()) {
@@ -391,9 +404,10 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// How deep triple terms may be nested. It is less than what
-/// [`crate::turtle::parse`] accepts, so everything stored can be read back.
-const NESTING: usize = 32;
+/// How deep triple terms may be nested in data. The history adds a level. It is
+/// less than what [`crate::turtle::parse`] accepts, so everything stored can be
+/// read back.
+const NESTING: usize = 31;
 
 /// Refuses terms that could not be written as Turtle. The parts of a triple
 /// term are checked when they are interned themselves.
@@ -432,15 +446,7 @@ fn check_term(term: &TermValue) -> Result<(), StoreError> {
                 invalid(format!("a literal with a language has the type {expected}"))
             }
         }
-        TermValue::Triple { s, p, .. } => {
-            check_triple(s, p)?;
-            if is_nested_deeper(term, NESTING) {
-                return invalid(format!(
-                    "triples are nested more than {NESTING} levels deep"
-                ));
-            }
-            Ok(())
-        }
+        TermValue::Triple { s, p, .. } => check_triple(s, p),
         _ => Ok(()),
     }
 }

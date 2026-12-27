@@ -352,6 +352,12 @@ impl Debounce {
         self.pending = Some((first, at));
     }
 
+    /// Tries again later, or as soon as the next change is due.
+    fn retry(&mut self, now: Instant) {
+        const PAUSE: Duration = Duration::from_secs(10);
+        self.changed(now + PAUSE);
+    }
+
     fn due(&self) -> Option<Instant> {
         let (timing, (first, last)) = (self.timing?, self.pending?);
         let quiet = last.checked_add(timing.quiet);
@@ -437,7 +443,7 @@ impl Worker {
             }
             // The files come first because they take less time.
             if export.take(Instant::now()) && self.needs_export() && self.export().is_err() {
-                export.changed(Instant::now());
+                export.retry(Instant::now());
             }
             if inference.take(Instant::now()) && self.needs_inference() {
                 // The status tells about an error.
@@ -885,6 +891,12 @@ mod tests {
         assert_eq!(debounce.due(), None);
         debounce.changed(at(301));
         assert_eq!(debounce.due(), Some(at(331)));
+
+        let mut failed = Debounce::new(Some(Timing::default()));
+        failed.retry(at(0));
+        assert_eq!(failed.due(), Some(at(40)));
+        failed.changed(at(1));
+        assert_eq!(failed.due(), Some(at(31)));
 
         let mut never = Debounce::new(None);
         never.changed(at(0));

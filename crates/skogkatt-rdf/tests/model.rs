@@ -173,12 +173,19 @@ fn random_changes_agree_with_the_model() {
                     } else {
                         BTreeSet::from([o.clone()])
                     };
-                    subj.extend(
-                        wanted
-                            .iter()
-                            .map(|t| t.1.clone())
-                            .filter(|x| !has_owner(&m, x)),
-                    );
+                    // Old parts that are free by now, as far as links lead to them.
+                    let pr = props(&m);
+                    let mut seen = BTreeSet::from([o.clone()]);
+                    let mut queue = vec![o.clone()];
+                    while let Some(x) = queue.pop() {
+                        for t in wanted.iter().filter(|t| t.1 == x && pr.contains(&t.2)) {
+                            let free = subj.contains(&t.3) || !has_owner(&m, &t.3);
+                            if free && seen.insert(t.3.clone()) {
+                                subj.insert(t.3.clone());
+                                queue.push(t.3.clone());
+                            }
+                        }
+                    }
                     next.retain(|t| !subj.contains(&t.1));
                     next.extend(wanted.into_iter().filter(|t| subj.contains(&t.1)));
                     log = format!("revert {o} {k}");

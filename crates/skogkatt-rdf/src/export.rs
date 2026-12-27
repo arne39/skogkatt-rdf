@@ -82,15 +82,13 @@ struct File {
 /// # Errors
 ///
 /// Fails if the store cannot be read, if a file cannot be written, or if
-/// `directory` contains the export of another store.
+/// `directory` contains the export of another store or an unreadable manifest.
 pub fn write(snapshot: &Snapshot, directory: &Path) -> Result<(), ExportError> {
     fs::create_dir_all(directory).map_err(at(directory))?;
     let store = snapshot.store_id()?;
     let previous = match read_manifest(directory) {
         Ok(manifest) if manifest.store == store => manifest.graphs,
         Ok(_) => return Err(ExportError::Foreign(directory.to_owned())),
-        // A damaged manifest is replaced.
-        Err(ExportError::Manifest(_)) => BTreeMap::new(),
         Err(ExportError::File { error, .. }) if error.kind() == io::ErrorKind::NotFound => {
             BTreeMap::new()
         }
