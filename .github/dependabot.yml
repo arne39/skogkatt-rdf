@@ -5,18 +5,17 @@ updates:
     schedule:
       interval: weekly
     groups:
-      # Pinned to the same exact version, so they have to move together.
-      purrdf:
-        patterns:
-          - "purrdf*"
       cargo-minor-and-patch:
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
+        exclude-patterns: ["purrdf*"]
+        update-types: [minor, patch]
+      # purrdf and purrdf-core are pinned to the same version and move together.
+      purrdf:
+        patterns: ["purrdf*"]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
