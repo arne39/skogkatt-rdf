@@ -3,7 +3,7 @@
 //! A [`Service`] owns a store and one background thread. The thread waits until
 //! the data has been quiet for a while and then computes everything again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -166,7 +166,10 @@ pub struct Status {
     pub running: bool,
     /// The outcome of the last computation, if there was one.
     pub report: Option<Report>,
-    /// Why the last automatic export failed.
+    /// Why the last computation could not read or write the store. The report is
+    /// older then.
+    pub inference_error: Option<String>,
+    /// Why the last export failed.
     pub export_error: Option<String>,
 }
 
@@ -175,6 +178,8 @@ pub struct Status {
 struct Record {
     /// The input of the current inferred graphs.
     basis: Option<Basis>,
+    /// The input of a computation that failed and would fail again.
+    failed: Option<Basis>,
     report: Report,
 }
 
@@ -187,7 +192,7 @@ struct Basis {
 
 enum Message {
     Changed(Instant),
-    Infer(Sender<Result<(), StoreError>>),
+    Infer(Sender<Result<(), ServiceError>>),
     Export(Sender<Result<(), ServiceError>>),
     Stop,
 }
@@ -195,6 +200,7 @@ enum Message {
 #[derive(Default)]
 struct Shared {
     running: bool,
+    inference_error: Option<String>,
     export_error: Option<String>,
 }
 
@@ -222,6 +228,12 @@ impl Service {
         let store = Arc::new(store);
         let config = Arc::new(config);
         let shared = Arc::new(Mutex::new(Shared::default()));
+        for graph in &config.shapes_graphs {
+            if purrdf::iri::is_absolute(graph).ok() != Some(true) {
+                let message = format!("the shapes graph needs an absolute IRI: {graph:?}");
+                return Err(StoreError::Invalid(message).into());
+            }
+        }
         let files = Files::read(&config)?;
         declare_parts(&store, &files.ontology)?;
 
@@ -259,6 +271,9 @@ impl Service {
     /// and waits for the result. A contradiction is not an error here but part
     /// of the report.
     ///
+    /// Storing the result needs the right to write, so this waits for an open
+    /// transaction. Do not call it from the thread that holds one.
+    ///
     /// # Errors
     ///
     /// Fails if the store cannot be read or written.
@@ -284,15 +299,16 @@ impl Service {
     pub fn status(&self) -> Result<Status, ServiceError> {
         let snapshot = self.store.snapshot()?;
         let record = read_record(&snapshot)?;
-        let basis = Files::read(&self.config)
-            .ok()
-            .map(|files| files.basis(&self.config, &snapshot))
-            .transpose()?;
+        let basis = match Rules::of(&self.config) {
+            Ok(rules) => Some(rules.basis(&self.config, &snapshot)?),
+            Err(_) => None,
+        };
         let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(Status {
             stale: basis.is_none() || record.as_ref().and_then(|r| r.basis.clone()) != basis,
             running: shared.running,
             report: record.map(|record| record.report),
+            inference_error: shared.inference_error.clone(),
             export_error: shared.export_error.clone(),
         })
     }
@@ -338,7 +354,10 @@ impl Debounce {
 
     fn due(&self) -> Option<Instant> {
         let (timing, (first, last)) = (self.timing?, self.pending?);
-        Some((last + timing.quiet).min(first + timing.max_wait))
+        let quiet = last.checked_add(timing.quiet);
+        let latest = first.checked_add(timing.max_wait);
+        // A time too far away to be expressed never comes.
+        [quiet, latest].into_iter().flatten().min()
     }
 
     /// Whether the changes are due. They count as processed then.
@@ -369,9 +388,11 @@ impl Worker {
         if self.needs_export() {
             export.changed(now);
         }
+        let mut waiting = VecDeque::new();
         loop {
             let due = [inference.due(), export.due()].into_iter().flatten().min();
             let message = match due {
+                _ if !waiting.is_empty() => Ok(waiting.pop_front().expect("just checked")),
                 Some(due) => messages.recv_timeout(due.saturating_duration_since(Instant::now())),
                 None => messages.recv().map_err(RecvTimeoutError::from),
             };
@@ -383,12 +404,33 @@ impl Worker {
                     continue;
                 }
                 Ok(Message::Infer(answer)) => {
-                    inference.pending = None;
-                    let _ = answer.send(self.infer());
+                    // One computation answers everyone who is waiting.
+                    let mut answers = vec![answer];
+                    let mut others = Vec::new();
+                    for message in messages.try_iter() {
+                        match message {
+                            Message::Infer(answer) => answers.push(answer),
+                            other => others.push(other),
+                        }
+                    }
+                    waiting.extend(others);
+                    let result = self.infer();
+                    if result.is_ok() {
+                        inference.pending = None;
+                    }
+                    let message = result.as_ref().err().map(ToString::to_string);
+                    let _ = answers.remove(0).send(result.map_err(ServiceError::from));
+                    for answer in answers {
+                        let error = message.clone().map(ServiceError::Stopped);
+                        let _ = answer.send(error.map_or(Ok(()), Err));
+                    }
                 }
                 Ok(Message::Export(answer)) => {
-                    export.pending = None;
-                    let _ = answer.send(self.export());
+                    let result = self.export();
+                    if result.is_ok() {
+                        export.pending = None;
+                    }
+                    let _ = answer.send(result);
                 }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -398,7 +440,7 @@ impl Worker {
                 export.changed(Instant::now());
             }
             if inference.take(Instant::now()) && self.needs_inference() {
-                // The status stays stale if the result cannot be stored.
+                // The status tells about an error.
                 let _ = self.infer();
             }
         }
@@ -407,10 +449,10 @@ impl Worker {
     fn needs_inference(&self) -> bool {
         let current = || -> Result<bool, ServiceError> {
             let snapshot = self.store.snapshot()?;
-            let basis = Files::read(&self.config)?.basis(&self.config, &snapshot)?;
+            let basis = Rules::of(&self.config)?.basis(&self.config, &snapshot)?;
             let empty = basis.data_version == 0;
-            let record = read_record(&snapshot)?;
-            Ok(!empty && record.and_then(|record| record.basis) != Some(basis))
+            let known = read_record(&snapshot)?.and_then(|record| record.basis.or(record.failed));
+            Ok(!empty && known != Some(basis))
         };
         // The computation reports the error.
         current().unwrap_or(true)
@@ -420,10 +462,8 @@ impl Worker {
         let Some(directory) = &self.config.export_directory else {
             return false;
         };
-        let version = self.store.snapshot().and_then(|s| s.version());
-        version.map_or(true, |version| {
-            version != export::exported_version(directory).unwrap_or(0)
-        })
+        let state = self.store.snapshot().and_then(|s| s.state_name());
+        state.map_or(true, |state| state != export::exported_state(directory))
     }
 
     fn export(&self) -> Result<(), ServiceError> {
@@ -445,31 +485,43 @@ impl Worker {
         self.shared().running = true;
         // A panic in a reasoner must not end the thread.
         let result = catch_unwind(AssertUnwindSafe(|| self.compute()));
-        let result = result.unwrap_or_else(|_| {
+        let result = result.unwrap_or_else(|panic| {
+            let text = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
             let failure = Failure {
                 kind: FailureKind::Internal,
-                message: "the computation panicked".to_owned(),
+                message: format!("the computation panicked: {text}"),
             };
-            self.keep_inferences(Instant::now(), failure)
+            self.keep_inferences(Instant::now(), None, failure)
         });
-        self.shared().running = false;
+        let mut shared = self.shared();
+        shared.running = false;
+        shared.inference_error = result.as_ref().err().map(ToString::to_string);
         result
     }
 
     fn compute(&self) -> Result<(), StoreError> {
         let start = Instant::now();
+        // If the input changes in the meantime, the next run is not skipped.
+        let attempted = match Rules::of(&self.config) {
+            Ok(rules) => Some(rules.basis(&self.config, &self.store.snapshot()?)?),
+            Err(_) => None,
+        };
         let (basis, computed) = match self.prepare() {
             Ok(input) => {
                 let options = self.config.inference_options;
                 match infer(&input.explicit, &input.shapes, options) {
                     Ok(inferred) => (input.basis.clone(), (input, inferred)),
-                    Err(error) => return self.keep_inferences(start, error.into()),
+                    Err(error) => return self.keep_inferences(start, attempted, error.into()),
                 }
             }
             Err(Unprepared::Store(error)) => return Err(error),
             Err(Unprepared::Rules(message)) => {
                 let kind = FailureKind::Rules;
-                return self.keep_inferences(start, Failure { kind, message });
+                return self.keep_inferences(start, attempted, Failure { kind, message });
             }
         };
         let (input, inferred) = computed;
@@ -489,22 +541,35 @@ impl Worker {
         }
         let record = Record {
             basis: Some(basis),
+            failed: None,
             report,
         };
         let graphs = Some((&*inferred.owl, &*inferred.shacl));
-        self.store
-            .finish_inference(graphs, Some(&encode(&record)))?;
-        Ok(())
+        match self.store.finish_inference(graphs, Some(&encode(&record))) {
+            // A rule can create terms that the store does not accept.
+            Err(StoreError::Invalid(message)) => {
+                let kind = FailureKind::Rules;
+                self.keep_inferences(start, attempted, Failure { kind, message })
+            }
+            result => result.map(drop),
+        }
     }
 
-    /// Reports a failure. The inferred graphs stay and become stale.
-    fn keep_inferences(&self, start: Instant, failure: Failure) -> Result<(), StoreError> {
+    /// Reports a failure of the computation with the input `failed`. The
+    /// inferred graphs stay and become stale.
+    fn keep_inferences(
+        &self,
+        start: Instant,
+        failed: Option<Basis>,
+        failure: Failure,
+    ) -> Result<(), StoreError> {
         let mut report = report(start);
         report.failure = Some(failure);
         // Even if the input is the same as before, for example because only the
         // limits changed, the graphs are not the result of this computation.
         let record = Record {
             basis: None,
+            failed,
             report,
         };
         self.store.finish_inference(None, Some(&encode(&record)))?;
@@ -521,7 +586,7 @@ impl Worker {
             result => result?,
         }
         let snapshot = self.store.snapshot()?;
-        let basis = files.basis(&self.config, &snapshot)?;
+        let basis = files.rules.basis(&self.config, &snapshot)?;
 
         let explicit = snapshot.explicit()?;
         let mut sources = vec![&*explicit];
@@ -593,28 +658,59 @@ impl From<InferenceError> for Failure {
 struct Files {
     ontology: Vec<Arc<RdfDataset>>,
     shapes: Vec<Arc<RdfDataset>>,
-    hasher: blake3::Hasher,
+    rules: Rules,
 }
+
+/// Identifies the content of the configured files.
+struct Rules(blake3::Hasher);
 
 impl Files {
     fn read(config: &Config) -> Result<Self, ServiceError> {
-        let mut hasher = blake3::Hasher::new();
+        let mut rules = Rules::new(config);
         let mut read = |paths: &[PathBuf]| -> Result<Vec<_>, ServiceError> {
-            hasher.update(&paths.len().to_be_bytes());
             paths
                 .iter()
-                .map(|path| read_file(path, &mut hasher))
+                .map(|path| parse_file(path, &rules.add(path)?))
                 .collect()
         };
         Ok(Self {
             ontology: read(&config.ontology_files)?,
             shapes: read(&config.shapes_files)?,
-            hasher,
+            rules,
         })
+    }
+}
+
+impl Rules {
+    fn new(config: &Config) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        for number in [
+            config.ontology_files.len(),
+            config.shapes_files.len(),
+            config.inference_options.max_rounds,
+        ] {
+            hasher.update(&number.to_be_bytes());
+        }
+        Self(hasher)
+    }
+
+    /// Reads the files without parsing them.
+    fn of(config: &Config) -> Result<Self, ServiceError> {
+        let mut rules = Self::new(config);
+        for path in config.ontology_files.iter().chain(&config.shapes_files) {
+            rules.add(path)?;
+        }
+        Ok(rules)
+    }
+
+    fn add(&mut self, path: &Path) -> Result<Vec<u8>, ServiceError> {
+        let bytes = std::fs::read(path).map_err(|error| file_error(path, &error))?;
+        self.0.update(blake3::hash(&bytes).as_bytes());
+        Ok(bytes)
     }
 
     fn basis(&self, config: &Config, snapshot: &Snapshot) -> Result<Basis, StoreError> {
-        let mut hasher = self.hasher.clone();
+        let mut hasher = self.0.clone();
         for graph in &config.shapes_graphs {
             hasher.update(graph.as_bytes());
             hasher.update(b"\n");
@@ -626,19 +722,20 @@ impl Files {
     }
 }
 
-fn read_file(path: &Path, hasher: &mut blake3::Hasher) -> Result<Arc<RdfDataset>, ServiceError> {
-    let failed = |message: String| ServiceError::File {
+fn file_error(path: &Path, error: &dyn std::fmt::Display) -> ServiceError {
+    ServiceError::File {
         path: path.to_owned(),
-        message,
-    };
-    let bytes = std::fs::read(path).map_err(|error| failed(error.to_string()))?;
-    hasher.update(blake3::hash(&bytes).as_bytes());
+        message: error.to_string(),
+    }
+}
+
+fn parse_file(path: &Path, bytes: &[u8]) -> Result<Arc<RdfDataset>, ServiceError> {
     let media_type = match path.extension().and_then(|extension| extension.to_str()) {
         Some("nt") => "application/n-triples",
         Some("rdf" | "owl" | "xml") => "application/rdf+xml",
         _ => "text/turtle",
     };
-    parse_dataset(&bytes, media_type, None).map_err(|error| failed(error.to_string()))
+    parse_dataset(bytes, media_type, None).map_err(|error| file_error(path, &error))
 }
 
 /// Copies the part properties of the ontology files to the store.

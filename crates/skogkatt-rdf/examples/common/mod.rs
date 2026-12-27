@@ -37,7 +37,9 @@ pub fn data(objects: usize, revisions: bool) -> String {
         let next = if i % 1000 == 999 { block } else { i + 1 };
         let mark = |n: usize| {
             if revisions {
-                format!(" ~ <urn:sk:{i}-{n}> {{| sk:validFrom <http://example.org/o{i}/r1> |}}")
+                format!(
+                    " ~ <urn:sk:reifier:{i}-{n}> {{| sk:validFrom <http://example.org/o{i}/r1> |}}"
+                )
             } else {
                 String::new()
             }

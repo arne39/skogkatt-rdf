@@ -26,14 +26,65 @@ const PREFIXES: [(&str, &str); 8] = [
 #[error("Turtle: {0}")]
 pub struct TurtleError(String);
 
+/// How deep triples may be nested in a document. purrdf reads them recursively,
+/// so without a limit a small document could exhaust the stack.
+const NESTING: usize = 64;
+
 /// Reads a Turtle document.
 ///
 /// # Errors
 ///
-/// Fails if `text` is not valid Turtle or has relative IRIs without a base.
+/// Fails if `text` is not valid Turtle, has relative IRIs without a base, or
+/// nests triples more than 64 levels deep.
 pub fn parse(text: &str) -> Result<Arc<RdfDataset>, TurtleError> {
+    if nesting(text.as_bytes()) > NESTING {
+        let message = format!("triples are nested more than {NESTING} levels deep");
+        return Err(TurtleError(message));
+    }
     parse_dataset(text.as_bytes(), "text/turtle", None)
         .map_err(|error| TurtleError(error.to_string()))
+}
+
+/// The deepest nesting of `<<` in a Turtle document.
+fn nesting(mut text: &[u8]) -> usize {
+    let (mut depth, mut deepest) = (0_usize, 0);
+    let after = |text: &[u8], end: u8| text.iter().position(|byte| *byte == end).map(|at| at + 1);
+    while let Some(first) = text.first() {
+        let length = match first {
+            b'<' if text.starts_with(b"<<") => {
+                depth += 1;
+                deepest = deepest.max(depth);
+                Some(2)
+            }
+            b'>' if text.starts_with(b">>") => {
+                depth = depth.saturating_sub(1);
+                Some(2)
+            }
+            b'<' => after(text, b'>'),
+            b'#' => after(text, b'\n'),
+            b'"' | b'\'' => Some(string_length(text)),
+            b'\\' => Some(2),
+            _ => Some(1),
+        };
+        text = length.and_then(|length| text.get(length..)).unwrap_or(&[]);
+    }
+    deepest
+}
+
+/// The length of the string at the start of `text`, with its quotes.
+fn string_length(text: &[u8]) -> usize {
+    let quote = text[0];
+    let long = [quote; 3];
+    let end = if text.starts_with(&long) {
+        &long[..]
+    } else {
+        &long[..1]
+    };
+    let mut at = end.len();
+    while at < text.len() && !text[at..].starts_with(end) {
+        at += if text[at] == b'\\' { 2 } else { 1 };
+    }
+    at + end.len()
 }
 
 /// Writes the default graph of `data` as Turtle.
@@ -90,10 +141,13 @@ impl<'a> Writer<'a> {
         {
             subjects.entry(s).or_default().push((p, o));
         }
+        for values in subjects.values_mut() {
+            values.sort_unstable();
+        }
         let asserted = |s: TermId, p, o| {
             subjects
                 .get(&s)
-                .is_some_and(|values| values.contains(&(p, o)))
+                .is_some_and(|values| values.binary_search(&(p, o)).is_ok())
         };
         let mut targets: HashMap<TermId, Vec<QuadIds<TermId>>> = HashMap::new();
         for quad in data.reifier_quads().filter(|quad| quad.g.is_none()) {

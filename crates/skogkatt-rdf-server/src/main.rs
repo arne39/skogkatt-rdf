@@ -30,6 +30,12 @@ async fn run(path: &Path) -> Result<(), Box<dyn Error>> {
     let store = Store::open(&config.data)?;
     let service = Arc::new(Service::start(store, config.service())?);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    if !config.listen.ip().is_loopback() && config.hosts.is_empty() {
+        eprintln!(
+            "warning: without hosts in the configuration, any website can reach this server \
+             through the browser of someone in its network"
+        );
+    }
     println!("listening on http://{}", listener.local_addr()?);
     axum::serve(listener, router(service.clone(), &config))
         .with_graceful_shutdown(async {

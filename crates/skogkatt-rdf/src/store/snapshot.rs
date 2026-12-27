@@ -1,12 +1,14 @@
 //! Reading: the view that purrdf queries.
 
+use std::fmt;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fjall::{Keyspace, Readable};
 pub use purrdf::SparqlResult as QueryResult;
 use purrdf::sparql::{
-    GovernedOutcome, NativeSparqlEngine, QueryGovernors, QueryOptions, WallDeadline,
+    GovernedOutcome, NativeSparqlEngine, QueryGovernors, QueryOptions, StopCause, StopSignal,
+    TrippedGovernor,
 };
 use purrdf::{
     DatasetView, FallibleDatasetView, GraphMatch, QuadIds, RdfDataset, RdfDatasetBuilder,
@@ -15,10 +17,54 @@ use purrdf::{
 use purrdf_core::dataset_view::{StatementIndexSupport, TermGuard};
 
 use super::term::{self, NodeId, StoredTerm};
-use super::{INFERENCE_KEY, Keyspaces, REIFIES, ReadError, StoreError, VERSION_KEY, invalid};
+use super::{
+    ID_KEY, INFERENCE_KEY, Keyspaces, REIFIES, ReadError, STATE_KEY, StoreError, VERSION_KEY,
+    invalid,
+};
 
 type Quad = QuadIds<NodeId>;
 type Match = GraphMatch<NodeId>;
+
+/// When to give up on a query. The default is never.
+#[derive(Clone, Default)]
+pub struct QueryLimits {
+    /// How long the query may take. purrdf does not interrupt a single large
+    /// step, such as sorting millions of rows, so it can take longer.
+    pub time: Option<Duration>,
+    /// Asked again and again whether to stop the query.
+    pub cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+/// Observes [`QueryLimits`] during a query.
+struct Stop {
+    deadline: Option<Instant>,
+    cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    cause: OnceLock<StopCause>,
+}
+
+impl fmt::Debug for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stop")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StopSignal for Stop {
+    fn poll(&self) -> Option<StopCause> {
+        if let Some(cause) = self.cause.get() {
+            return Some(*cause);
+        }
+        let cause = if self.cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
+            StopCause::Cancelled
+        } else if self.deadline.is_some_and(|end| end <= Instant::now()) {
+            StopCause::Deadline
+        } else {
+            return None;
+        };
+        Some(*self.cause.get_or_init(|| cause))
+    }
+}
 
 /// A consistent state of the store.
 ///
@@ -56,35 +102,49 @@ impl Snapshot {
     ///
     /// Fails if the query is invalid or the store cannot be read.
     pub fn query(&self, sparql: &str) -> Result<QueryResult, StoreError> {
-        self.run(sparql, &QueryGovernors::UNBOUNDED)
+        self.query_within(sparql, &QueryLimits::default())
     }
 
-    /// Runs a SPARQL query like [`Snapshot::query`], but gives up after
-    /// `limit`.
+    /// Runs a SPARQL query like [`Snapshot::query`], but gives up at one of the
+    /// `limits`.
     ///
     /// # Errors
     ///
-    /// As [`Snapshot::query`], and [`StoreError::Timeout`].
-    pub fn query_within(&self, sparql: &str, limit: Duration) -> Result<QueryResult, StoreError> {
-        let deadline = Arc::new(WallDeadline::after(limit));
-        self.run(
-            sparql,
-            &QueryGovernors::UNBOUNDED.with_stop_signal(deadline),
-        )
-    }
-
-    fn run(&self, sparql: &str, governors: &QueryGovernors) -> Result<QueryResult, StoreError> {
+    /// As [`Snapshot::query`], and [`StoreError::Timeout`] or
+    /// [`StoreError::Cancelled`].
+    pub fn query_within(
+        &self,
+        sparql: &str,
+        limits: &QueryLimits,
+    ) -> Result<QueryResult, StoreError> {
+        let mut governors = QueryGovernors::UNBOUNDED;
+        // A time too far away to be expressed never comes.
+        let deadline = limits
+            .time
+            .and_then(|time| Instant::now().checked_add(time));
+        if deadline.is_some() || limits.cancelled.is_some() {
+            governors = governors.with_stop_signal(Arc::new(Stop {
+                deadline,
+                cancelled: limits.cancelled.clone(),
+                cause: OnceLock::new(),
+            }));
+        }
         let request = SparqlRequest {
             query: sparql,
             base_iri: None,
             substitutions: &[],
         };
         let engine = NativeSparqlEngine::new();
-        let outcome = engine.query_governed_view(self, request, &QueryOptions::EMPTY, governors);
+        let outcome = engine.query_governed_view(self, request, &QueryOptions::EMPTY, &governors);
         self.check()?;
         match outcome {
             Ok(GovernedOutcome::Complete { result, .. }) => Ok(result),
-            Ok(GovernedOutcome::BudgetExhausted(_)) => Err(StoreError::Timeout),
+            Ok(GovernedOutcome::BudgetExhausted(exhausted)) => Err(match exhausted.tripped {
+                TrippedGovernor::Stopped {
+                    cause: StopCause::Cancelled,
+                } => StoreError::Cancelled,
+                _ => StoreError::Timeout,
+            }),
             Err(error) => Err(StoreError::Query(error.to_string())),
         }
     }
@@ -104,6 +164,30 @@ impl Snapshot {
             Some(bytes) => Ok(NodeId::from_bytes(&bytes)?.0),
             None => Ok(0),
         }
+    }
+
+    /// The random name that the store received when it was created. A store
+    /// rebuilt from an export has the name of the exported one.
+    pub(crate) fn store_id(&self) -> Result<String, StoreError> {
+        self.meta_text(ID_KEY)?
+            .ok_or_else(|| ReadError::Corrupt("name of the store").into())
+    }
+
+    /// The random name of this state of the explicit data. `None` if nothing
+    /// was ever stored. Unlike the version, it never repeats after a backup was
+    /// restored.
+    pub(crate) fn state_name(&self) -> Result<Option<String>, StoreError> {
+        self.meta_text(STATE_KEY)
+    }
+
+    fn meta_text(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let text = self
+            .inner
+            .get(&self.keyspaces.meta, key)
+            .map_err(ReadError::from)?;
+        text.map(|text| String::from_utf8(text.to_vec()))
+            .transpose()
+            .map_err(|_| ReadError::Corrupt("name").into())
     }
 
     /// What [`super::Store::finish_inference`] recorded last.
@@ -257,7 +341,7 @@ impl Snapshot {
     }
 
     pub(super) fn is_inferred(&self, graph: NodeId) -> bool {
-        self.graphs.contains(&(graph, true))
+        self.graphs.binary_search(&(graph, true)).is_ok()
     }
 
     /// Reads the rows of `index` that start with the bound ids of `prefix`.
@@ -306,6 +390,15 @@ impl Snapshot {
     }
 
     fn reifiers(&self, reifier: Option<NodeId>, graph: Match) -> Rows<'_> {
+        if let Match::Named(g) = graph {
+            return self.scan(
+                &self.keyspaces.reifier_grt,
+                &[Some(g), reifier],
+                [1, REIFIES_POSITION, 2, 0],
+                [None; 3],
+                graph,
+            );
+        }
         self.scan(
             &self.keyspaces.reifier_rtg,
             &[reifier],

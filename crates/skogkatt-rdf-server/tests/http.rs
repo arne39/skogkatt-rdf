@@ -192,6 +192,8 @@ async fn queries_follow_the_protocol() {
         "{}",
         reply.body
     );
+    let reply = get(select, "application/json").await;
+    assert_eq!(reply.content_type, "application/sparql-results+json");
     assert_eq!(get(select, "image/png").await.status, 406);
     assert_eq!(get("SELECT nonsense", "*/*").await.status, 400);
     let remote = "SELECT * { SERVICE <http://127.0.0.1:9/sparql> { ?s ?p ?o } }";
@@ -218,6 +220,9 @@ async fn queries_follow_the_protocol() {
     }
     assert!(server.ask("ex:p1 ex:power 5").await);
     assert_eq!(server.call("DELETE", "/sparql", "", "").await.status, 405);
+    let reply = server.call("GET", "/nothing", "", "").await;
+    assert_eq!(reply.status, 404);
+    assert!(reply.json()["error"].is_string());
 }
 
 #[tokio::test]
@@ -236,6 +241,7 @@ async fn unsuitable_changes_are_refused() {
     for (uri, kind, body, status) in [
         (uri.to_owned(), json, "{}", 400),
         (format!("{uri}?author=arne"), json, "{}", 400),
+        (format!("{uri}?{BY}&resaon=x"), json, "{}", 400),
         (format!("{uri}?{BY}"), "text/plain", "{}", 415),
         (format!("{uri}?{BY}"), json, r#"{"added":""}"#, 422),
         (format!("/publish?{BY}"), json, r#"{"objects":[]}"#, 400),
@@ -244,6 +250,7 @@ async fn unsuitable_changes_are_refused() {
         let reply = server.call("POST", &uri, kind, body).await;
         let reply = if uri.contains("object?") {
             assert_eq!(reply.status, 405);
+            assert!(reply.json()["error"].is_string());
             server.call("PUT", &uri, kind, body).await
         } else {
             reply
@@ -258,6 +265,9 @@ async fn unsuitable_changes_are_refused() {
     let reply = server.call("PUT", &uri, "text/turtle", other).await;
     assert_eq!(reply.status, 400);
     assert!(server.ask("ex:p1 ex:power 5").await);
+    // This would have exhausted the stack.
+    let nested = format!("ex:a ex:b {}", "<<( ex:a ex:b ".repeat(50_000));
+    assert_eq!(server.change("plant", "", &nested).await.status, 400);
 }
 
 #[tokio::test]
@@ -292,6 +302,26 @@ async fn websites_cannot_use_a_local_server() {
 
     let server = Server::with("hosts = [\"rdf.example\"]");
     assert_eq!(send(&server, "rdf.example", None).await, 200);
+    assert_eq!(send(&server, "rdf.example:8080", None).await, 200);
+    // A proxy may replace the host but not the origin.
+    let origin = Some("https://rdf.example");
+    assert_eq!(send(&server, local, origin).await, 200);
+    let origin = Some("https://rdf.example.evil.example");
+    assert_eq!(send(&server, local, origin).await, 403);
+    let server = Server::with("listen = \"127.0.0.2:7878\"");
+    assert_eq!(send(&server, "127.0.0.2:7878", None).await, 200);
+    assert_eq!(send(&server, "127.0.0.3:7878", None).await, 403);
+
+    // Links and images send no origin.
+    let server = Server::new();
+    for (site, status) in [("cross-site", 403), ("same-site", 403), ("none", 200)] {
+        let request = Request::builder()
+            .uri("/sparql?query=ASK%20%7B%7D")
+            .header("host", local)
+            .header("sec-fetch-site", site);
+        let request = request.body(Body::empty()).unwrap();
+        assert_eq!(server.send(request).await.status, status, "{site}");
+    }
     let server = Server::with("listen = \"0.0.0.0:7878\"");
     assert_eq!(send(&server, "anything.example", None).await, 200);
 }
@@ -307,6 +337,25 @@ async fn long_queries_end() {
     let kind = "application/sparql-query";
     assert_eq!(server.call("POST", "/sparql", kind, slow).await.status, 503);
     assert!(start.elapsed() < Duration::from_secs(8));
+}
+
+/// Without that, the queries of impatient clients would block all others.
+#[tokio::test]
+async fn abandoned_queries_stop() {
+    let server = Server::with("query_timeout_seconds = 100");
+    let many: String = (0..300).map(|n| format!("ex:n{n} ex:v {n} . ")).collect();
+    server.change("plant", "", &many).await;
+    let slow = "SELECT (COUNT(*) AS ?n) { ?a <http://example.org/v> ?x . ?b <http://example.org/v> ?y .
+        ?c <http://example.org/v> ?z . ?d <http://example.org/v> ?w FILTER(?x + ?y + ?z + ?w = -1) }";
+    let kind = "application/sparql-query";
+    let start = Instant::now();
+    for _ in 0..40 {
+        let request = server.call("POST", "/sparql", kind, slow);
+        let limit = Duration::from_millis(50);
+        assert!(tokio::time::timeout(limit, request).await.is_err());
+    }
+    assert!(server.ask("ex:n1 ex:v 1").await);
+    assert!(start.elapsed() < Duration::from_secs(20));
 }
 
 #[test]
@@ -329,5 +378,18 @@ fn unsuitable_configurations_are_refused() {
     for iri in ["plant", "urn:inferred:owl", "urn:sk:revisions"] {
         let text = format!("data = \"d\"\n[graphs]\na = \"{iri}\"");
         assert!(matches!(read(&text), Err(ConfigError::Graph(_))), "{iri}");
+    }
+    for name in ["", "a/b"] {
+        let text = format!("data = \"d\"\n[graphs]\n\"{name}\" = \"urn:g:a\"");
+        assert!(matches!(read(&text), Err(ConfigError::Name(_))), "{name}");
+    }
+    for host in ["rdf.example:80", "https://rdf.example", "::1", ""] {
+        let text = format!("data = \"d\"\nhosts = [\"{host}\"]");
+        assert!(matches!(read(&text), Err(ConfigError::Host(_))), "{host}");
+    }
+    assert!(read("data = \"d\"\nhosts = [\"rdf.example\", \"[::1]\"]").is_ok());
+    for setting in ["query_timeout_seconds = 0", "[inference]\nmax_rounds = 0"] {
+        let text = format!("data = \"d\"\n{setting}");
+        assert!(matches!(read(&text), Err(ConfigError::Syntax(..))));
     }
 }

@@ -1,3 +1,8 @@
+import copy
+import multiprocessing
+import os
+import pickle
+import signal
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -96,7 +101,13 @@ VALUES = [
     (True, Literal("true", XSD.boolean)),
     (5, Literal("5", XSD.integer)),
     (-0.5, Literal("-0.5", XSD.decimal)),
-    (1e300, Literal("1e+300", XSD.double)),
+    (1e300, Literal("1e300", XSD.double)),
+    (1.5e-07, Literal("1.5e-7", XSD.double)),
+    (2**70, Literal(str(2**70), XSD.integer)),
+    (
+        datetime(2026, 12, 27, 1, 2, 3, 40),
+        Literal("2026-12-27T01:02:03.000040", XSD.dateTime),
+    ),
     (float("-inf"), Literal("-INF", XSD.double)),
     (Decimal("1E+2"), Literal("100", XSD.decimal)),
     (date(2026, 12, 27), Literal("2026-12-27", XSD.date)),
@@ -136,11 +147,103 @@ def test_unsuitable_terms_are_refused(store):
         tx.add(Literal("a"), EX.p, 1)
     with pytest.raises(ValueError):
         Literal("a", direction="ltr")
+    zone = timezone(timedelta(hours=1, seconds=7))
+    with pytest.raises(ValueError):
+        tx.add(EX.a, EX.p, datetime(2026, 1, 1, tzinfo=zone))
     with pytest.raises(TypeError):
         store.publish(EX.pumpe1, author=EX.arne)
+    with pytest.raises(TypeError):
+        Store("nowhere", shapes_graphs="urn:g:shapes")
     with pytest.raises(InvalidError):
         with store.graph(PLANT).transaction(author="arne") as tx:
             tx.add(EX.a, EX.p, 1)
+
+
+def test_literals_have_python_values():
+    for name in ("unsignedLong", "negativeInteger", "byte"):
+        assert Literal("-7", XSD[name]).value == -7
+    for text in ("2026-12-27T01:02:03.5Z", "2026-12-27T01:02:03.500000000+00:00"):
+        expected = datetime(2026, 12, 27, 1, 2, 3, 500_000, timezone.utc)
+        assert Literal(text, XSD.dateTime).value == expected
+    for text, name in (("x", "integer"), ("x", "dateTime"), ("7", "duration")):
+        assert Literal(text, XSD[name]).value == text
+
+
+def test_namespaces_hide_no_names():
+    for name in ("title", "index", "count", "format", "_iri", "iri"):
+        assert getattr(EX, name) == EX[name] == f"http://example.org/{name}"
+    assert str(EX) == f"{EX}" == "http://example.org/"
+    for other in (copy.copy(EX), copy.deepcopy(EX), pickle.loads(pickle.dumps(EX))):
+        assert other == EX and other.a == EX.a
+    with pytest.raises(AttributeError):
+        EX.__wrapped__
+
+
+def test_invalid_literals_are_refused(store):
+    for literal in (
+        Literal("x", language="de_DE"),
+        Literal("x", language=""),
+        Literal("x", RDF.langString),
+    ):
+        with pytest.raises(InvalidError):
+            with store.graph(PLANT).transaction(author=EX.arne) as tx:
+                tx.add(EX.a, EX.p, literal)
+    store.infer_now()
+    assert store.graph(PLANT).turtle()
+
+
+def _use(store, queue):
+    try:
+        store.query("ASK {}")
+    except SkogkattError as error:
+        queue.put(str(error))
+
+
+def test_a_forked_process_cannot_use_the_store(store):
+    context = multiprocessing.get_context("fork")
+    queue = context.Queue()
+    child = context.Process(target=_use, args=(store, queue))
+    child.start()
+    assert "forked" in queue.get(timeout=20)
+    child.join(20)
+    assert child.exitcode == 0
+    load(store)
+
+
+SLOW = """SELECT (COUNT(*) AS ?n) { ?a <urn:v> ?x . ?b <urn:v> ?y . ?c <urn:v> ?z .
+    ?d <urn:v> ?w FILTER(?x + ?y + ?z + ?w = -1) }"""
+
+
+def test_queries_can_be_interrupted(store):
+    load(store, "".join(f"<urn:n{n}> <urn:v> {n} ." for n in range(300)))
+    timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT))
+    timer.start()
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        store.query(SLOW, timeout=60)
+    assert time.monotonic() - start < 10
+    assert store.query("ASK { ?s ?p 7 }") is True
+
+
+def test_closing_waits_for_other_threads(tmp_path):
+    store = Store(tmp_path / "store", infer_after=None)
+    load(store, "".join(f"<urn:n{n}> <urn:v> {n} ." for n in range(300)))
+    errors = []
+
+    def work():
+        try:
+            store.query(SLOW, timeout=1)
+        except QueryTimeout as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    time.sleep(0.3)
+    store.close()
+    assert len(errors) == 1 or not thread.is_alive()
+    Store(tmp_path / "store", infer_after=None).close()
+    thread.join()
+    assert len(errors) == 1
 
 
 def test_terms_of_rdflib_work(store):
@@ -173,10 +276,8 @@ def test_queries(store):
         store.query("CLEAR ALL")
     text = "".join(f"<urn:n{n}> <urn:v> {n} ." for n in range(300))
     load(store, text)
-    slow = """SELECT (COUNT(*) AS ?n) { ?a <urn:v> ?x . ?b <urn:v> ?y . ?c <urn:v> ?z .
-        ?d <urn:v> ?w FILTER(?x + ?y + ?z + ?w = -1) }"""
     with pytest.raises(QueryTimeout):
-        store.query(slow, timeout=0.3)
+        store.query(SLOW, timeout=0.3)
 
 
 def test_documents_can_be_replaced(store):

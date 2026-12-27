@@ -21,3 +21,4 @@ Repository = "https://github.com/arne39/skogkatt-rdf"
 [tool.maturin]
 module-name = "skogkatt_rdf._native"
 python-source = "python"
+exclude = ["**/__pycache__/**"]

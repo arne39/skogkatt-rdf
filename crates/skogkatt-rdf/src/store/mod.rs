@@ -28,7 +28,7 @@ use batch::Batch;
 
 pub use batch::Summary;
 pub use history::{Activity, Diff, Origin, Revision, Statement};
-pub use snapshot::{QueryResult, Snapshot};
+pub use snapshot::{QueryLimits, QueryResult, Snapshot};
 pub use term::{NodeId, StoredTerm};
 pub use transaction::Transaction;
 
@@ -50,6 +50,10 @@ pub const PARTS_GRAPH: &str = "urn:sk:parts";
 
 /// Counts the changes to explicit data.
 const VERSION_KEY: &str = "version";
+/// The random name of the store.
+const ID_KEY: &str = "id";
+/// The random name of the current state of the explicit data.
+const STATE_KEY: &str = "state";
 /// What is known about the inferred graphs.
 const INFERENCE_KEY: &str = "inference";
 
@@ -68,7 +72,7 @@ const JOURNAL_BYTES: u64 = 64 << 20;
 /// over 300,000 rows took 18 times as long.
 const CACHE_BYTES: u64 = 512 << 20;
 
-const FORMAT_VERSION: &[u8] = b"1";
+const FORMAT_VERSION: &[u8] = b"2";
 
 /// A failure while reading. It ends the query that hit it.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -132,6 +136,9 @@ pub enum StoreError {
     /// The query took longer than allowed.
     #[error("the query took too long")]
     Timeout,
+    /// The caller of the query gave up.
+    #[error("the query was cancelled")]
+    Cancelled,
     /// The query is invalid or could not be evaluated.
     #[error("query: {0}")]
     Query(String),
@@ -160,6 +167,7 @@ struct Keyspaces {
     /// `r rdf:reifies t` in graph `g`, where `t` is the triple term `s p o`.
     /// These rows are in no quad index.
     reifier_rtg: Keyspace,
+    reifier_grt: Keyspace,
     reifier_spotrg: Keyspace,
     reifier_osptrg: Keyspace,
 }
@@ -205,6 +213,7 @@ impl Store {
             ospg: keyspace("ospg")?,
             gspo: keyspace("gspo")?,
             reifier_rtg: keyspace("reifier_rtg")?,
+            reifier_grt: keyspace("reifier_grt")?,
             reifier_spotrg: keyspace("reifier_spotrg")?,
             reifier_osptrg: keyspace("reifier_osptrg")?,
         };
@@ -237,6 +246,8 @@ impl Store {
                 batch.insert(&keyspaces.terms, REIFIES.0.to_be_bytes(), reifies);
                 batch.insert(&keyspaces.meta, "next_id", next.to_be_bytes());
                 batch.insert(&keyspaces.meta, "format", FORMAT_VERSION);
+                let id = uuid::Uuid::now_v7().to_string();
+                batch.insert(&keyspaces.meta, ID_KEY, id);
                 batch.commit()?;
                 next
             }
@@ -307,9 +318,16 @@ impl Store {
         transaction.commit()
     }
 
-    /// Fills an empty store with exported graphs, including their history.
-    pub(crate) fn fill(&self, graphs: &[(String, Arc<RdfDataset>)]) -> Result<(), StoreError> {
+    /// Fills an empty store with exported graphs, including their history. It
+    /// continues the exported store `id`, which had the state `state`.
+    pub(crate) fn fill(
+        &self,
+        id: &str,
+        state: Option<&str>,
+        graphs: &[(String, Arc<RdfDataset>)],
+    ) -> Result<(), StoreError> {
         let mut batch = self.batch()?;
+        batch.continue_from(id, state);
         for (iri, data) in graphs {
             for (row, _) in batch.read(iri, data)? {
                 batch.set(row, true);

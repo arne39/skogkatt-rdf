@@ -149,13 +149,16 @@ impl<'a> Transaction<'a> {
         data: &RdfDataset,
     ) -> Result<(), StoreError> {
         check_graph(graph)?;
+        if is_history(object, "") {
+            return Err(StoreError::Managed(format!("<{object}>")));
+        }
         let g = self.batch.intern_graph(graph)?;
         let object = self.batch.intern(&iri(object))?;
         let terms = Terms::new(&mut self.batch)?;
         let changes = self.batch.changes()?;
         let view = View::new(&self.batch, &terms, &changes)?;
         let mut obsolete = Vec::new();
-        for node in view.with_parts(object)? {
+        for node in view.with_parts(object, |_| true)? {
             obsolete.extend(view.rows(Some(node), None, None, true)?);
         }
         for row in obsolete.into_iter().filter(|row| row.g == g) {
@@ -163,16 +166,27 @@ impl<'a> Transaction<'a> {
         }
         self.load(graph, data)?;
 
-        let described: BTreeSet<NodeId> = self
+        let described: HashSet<Row> = self
             .batch
             .read(graph, data)?
             .into_iter()
             .filter(|(_, history)| !history)
-            .map(|(row, _)| row.s)
+            .map(|(row, _)| row)
             .collect();
         let changes = self.batch.changes()?;
-        let nodes = View::new(&self.batch, &terms, &changes)?.with_parts(object)?;
-        if let Some(other) = described.difference(&nodes).next() {
+        let view = View::new(&self.batch, &terms, &changes)?;
+        let is_wanted = |row: &Row| row.g != g || described.contains(row);
+        let nodes = view.with_parts(object, is_wanted)?;
+        // Nodes that only now became parts can have other triples.
+        let mut obsolete = Vec::new();
+        for &node in &nodes {
+            obsolete.extend(view.rows(Some(node), None, None, true)?);
+        }
+        for row in obsolete.into_iter().filter(|row| !is_wanted(row)) {
+            self.batch.set(row, false);
+        }
+        let subjects: BTreeSet<NodeId> = described.iter().map(|row| row.s).collect();
+        if let Some(other) = subjects.difference(&nodes).next() {
             return Err(invalid(format!(
                 "<{}> is neither <{}> nor one of its parts",
                 self.batch.iri(*other)?,
@@ -228,76 +242,40 @@ impl<'a> Transaction<'a> {
     ///
     /// This is a change like any other: it belongs to the open revision, and
     /// the history stays. Triples of parts are restored and removed as well,
-    /// except for parts that are revisioned objects themselves by now.
+    /// except for nodes that are revisioned objects themselves by now or belong
+    /// to another one.
     ///
     /// # Errors
     ///
     /// Fails if the object has no such revision or the store cannot be read.
     pub fn revert(&mut self, object: &str, number: u64) -> Result<(), StoreError> {
-        let before = &self.batch.before;
-        let wanted = before.rows_at(object, number)?;
-        let latest = before.revisions(object)?.last().map_or(0, |r| r.number);
-        let current = before.rows_at(object, latest)?;
+        let wanted = self.batch.before.rows_at(object, number)?;
+        let object = self.batch.intern(&iri(object))?;
+        let terms = Terms::new(&mut self.batch)?;
+        let changes = self.batch.changes()?;
+        let mut view = View::new(&self.batch, &terms, &changes)?;
 
-        let object = self.batch.find(&iri(object))?;
-        let type_and_class = (
-            self.batch.find(&iri(vocab::RDF_TYPE))?,
-            self.batch.find(&iri(vocab::REVISIONED_OBJECT))?,
-        );
-        let mut subjects = BTreeSet::new();
-        for subject in wanted.iter().chain(&current).map(|row| row.s) {
-            let independent = match type_and_class {
-                (Some(p), Some(o)) if Some(subject) != object => {
-                    !self.data_rows(subject, Some((p, o)))?.is_empty()
-                }
-                _ => false,
-            };
-            if !independent {
-                subjects.insert(subject);
+        let mut nodes = BTreeSet::from([object]);
+        if view.is_revisioned(object, true)? {
+            nodes = view.with_parts(object, |_| true)?;
+        }
+        for row in &wanted {
+            // Everything else that has an owner belongs to another object.
+            if !nodes.contains(&row.s) && view.owner(row.s, true)?.is_none() {
+                nodes.insert(row.s);
             }
         }
-
-        let mut obsolete: Vec<Row> = self
-            .batch
-            .touched()
-            .filter(|row| subjects.contains(&row.s))
-            .collect();
-        for &subject in &subjects {
-            obsolete.extend(self.data_rows(subject, None)?);
+        let mut obsolete = Vec::new();
+        for &node in &nodes {
+            obsolete.extend(view.rows(Some(node), None, None, true)?);
         }
         for row in obsolete {
             self.batch.set(row, false);
         }
-        for row in wanted {
-            if subjects.contains(&row.s) {
-                self.batch.set(row, true);
-            }
+        for row in wanted.into_iter().filter(|row| nodes.contains(&row.s)) {
+            self.batch.set(row, true);
         }
         Ok(())
-    }
-
-    /// The stored rows about `subject` in all data graphs, or only those with
-    /// the given predicate and object.
-    fn data_rows(
-        &self,
-        subject: NodeId,
-        value: Option<(NodeId, NodeId)>,
-    ) -> Result<Vec<Row>, StoreError> {
-        let before = &self.batch.before;
-        let revisions = self.batch.find(&iri(REVISIONS_GRAPH))?;
-        let (p, o) = value.unzip();
-        let reifiers = value.is_none().then(|| before.reifier_quads_of(subject));
-        let rows = before
-            .quads_for_pattern(Some(subject), p, o, GraphMatch::Any)
-            .chain(reifiers.into_iter().flatten())
-            .filter(|quad| {
-                quad.g
-                    .is_some_and(|g| Some(g) != revisions && !before.is_inferred(g))
-            })
-            .map(|quad| before.stored_row(quad))
-            .collect::<Result<_, _>>()?;
-        before.check()?;
-        Ok(rows)
     }
 
     /// Writes all changes and their history to disk and makes them visible.
@@ -319,15 +297,17 @@ impl<'a> Transaction<'a> {
             .map(|(row, _)| row.o)
             .collect();
         let events = events(writer.batch, &writer.terms, &changes)?;
+        let mut drafts = Vec::new();
         for (object, events) in events {
             let revision = writer.open_revision(object)?;
             for row in events.ended {
-                writer.end(row, &revision)?;
+                drafts.extend(writer.end(row, &revision)?);
             }
             for row in events.begun {
                 writer.begin(row, &revision)?;
             }
         }
+        writer.finish_drafts(drafts)?;
         self.batch.commit()?;
         Ok(Summary::of(&changes))
     }
@@ -458,7 +438,7 @@ fn events(
         }
         moved.insert(node);
         for after in [false, true] {
-            queue.extend(view.children(node, after)?);
+            queue.extend(view.children(node, after, |_| true)?);
         }
     }
 
@@ -479,11 +459,15 @@ fn events(
     for node in moved {
         if let Some(object) = view.owner(node, false)? {
             let rows = view.rows(Some(node), None, None, false)?;
-            events.entry(object).or_default().ended.extend(rows);
+            if !rows.is_empty() {
+                events.entry(object).or_default().ended.extend(rows);
+            }
         }
         if let Some(object) = view.owner(node, true)? {
             let rows = view.rows(Some(node), None, None, true)?;
-            events.entry(object).or_default().begun.extend(rows);
+            if !rows.is_empty() {
+                events.entry(object).or_default().begun.extend(rows);
+            }
         }
     }
     Ok(events)
@@ -591,18 +575,42 @@ impl<'v, 'a> View<'v, 'a> {
         Ok(rows)
     }
 
-    /// The values of the part properties of `node`.
-    fn children(&self, node: NodeId, after: bool) -> Result<Vec<NodeId>, StoreError> {
-        self.links(after, |property| (Some(node), property, None), |row| row.o)
+    /// The parts that `node` has through rows with `counts`.
+    fn children(
+        &self,
+        node: NodeId,
+        after: bool,
+        counts: impl Fn(&Row) -> bool,
+    ) -> Result<Vec<NodeId>, StoreError> {
+        let mut children = Vec::new();
+        for row in self.links(after, |property| (Some(node), property, None))? {
+            if counts(&row) && self.can_be_part(row.o)? {
+                children.push(row.o);
+            }
+        }
+        Ok(children)
+    }
+
+    /// Literals have no triples, and the triples of a reifier belong to the
+    /// history of what it reifies.
+    fn can_be_part(&self, node: NodeId) -> Result<bool, StoreError> {
+        Ok(match self.batch.value(node)? {
+            TermValue::Iri(iri) => !is_history(&iri, ""),
+            _ => false,
+        })
     }
 
     /// `object` and all its parts after the changes, without those that are
-    /// revisioned objects themselves.
-    fn with_parts(&self, object: NodeId) -> Result<BTreeSet<NodeId>, StoreError> {
+    /// revisioned objects themselves. Only links with `counts` are followed.
+    fn with_parts(
+        &self,
+        object: NodeId,
+        counts: impl Fn(&Row) -> bool,
+    ) -> Result<BTreeSet<NodeId>, StoreError> {
         let mut nodes = BTreeSet::from([object]);
         let mut queue = vec![object];
         while let Some(node) = queue.pop() {
-            for part in self.children(node, true)? {
+            for part in self.children(node, true, &counts)? {
                 if !nodes.contains(&part) && !self.is_revisioned(part, true)? {
                     nodes.insert(part);
                     queue.push(part);
@@ -619,16 +627,17 @@ impl<'v, 'a> View<'v, 'a> {
 
     /// The nodes that have `node` as a part.
     fn parents(&self, node: NodeId, after: bool) -> Result<Vec<NodeId>, StoreError> {
-        self.links(after, |property| (None, property, Some(node)), |row| row.s)
+        let links = self.links(after, |property| (None, property, Some(node)))?;
+        Ok(links.iter().map(|row| row.s).collect())
     }
 
+    /// The rows with a part property that match a pattern.
     fn links(
         &self,
         after: bool,
         pattern: impl Fn(Option<NodeId>) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>),
-        end: impl Fn(&Row) -> NodeId,
-    ) -> Result<Vec<NodeId>, StoreError> {
-        let mut ends = Vec::new();
+    ) -> Result<Vec<Row>, StoreError> {
+        let mut links = Vec::new();
         for &property in &self.parts {
             let declared = self.rows(
                 Some(property),
@@ -638,10 +647,10 @@ impl<'v, 'a> View<'v, 'a> {
             )?;
             if !declared.is_empty() {
                 let (s, p, o) = pattern(Some(property));
-                ends.extend(self.rows(s, p, o, after)?.iter().map(&end));
+                links.extend(self.rows(s, p, o, after)?);
             }
         }
-        Ok(ends)
+        Ok(links)
     }
 
     /// The revisioned object that `node` is or belongs to.
@@ -651,25 +660,41 @@ impl<'v, 'a> View<'v, 'a> {
         }
         let mut owner = None;
         let mut seen = HashSet::from([node]);
-        let mut queue = vec![node];
+        let mut queue = Vec::new();
+        if self.can_be_part(node)? {
+            queue.push(node);
+        }
+        // Whether every node on the way has the same owner as `node`.
+        let mut is_chain = true;
         while let Some(next) = queue.pop() {
-            if !self.is_revisioned(next, after)? {
-                for parent in self.parents(next, after)? {
-                    if seen.insert(parent) {
-                        queue.push(parent);
-                    }
-                }
-            } else if let Some(first) = owner {
-                return Err(StoreError::SharedPart {
-                    part: self.batch.iri(node)?,
-                    first: self.batch.iri(first)?,
-                    second: self.batch.iri(next)?,
-                });
+            let found = if let Some(known) = self.owners.get(&(next, after)) {
+                *known
+            } else if self.is_revisioned(next, after)? {
+                Some(next)
             } else {
-                owner = Some(next);
+                let parents = self.parents(next, after)?;
+                is_chain &= parents.len() <= 1;
+                queue.extend(parents.into_iter().filter(|parent| seen.insert(*parent)));
+                None
+            };
+            match (owner, found) {
+                (Some(first), Some(second)) if first != second => {
+                    return Err(StoreError::SharedPart {
+                        part: self.batch.iri(node)?,
+                        first: self.batch.iri(first)?,
+                        second: self.batch.iri(second)?,
+                    });
+                }
+                _ => owner = owner.or(found),
             }
         }
-        self.owners.insert((node, after), owner);
+        // Long chains of parts would take quadratic time otherwise.
+        if is_chain || owner.is_none() {
+            let known = seen.into_iter().map(|node| ((node, after), owner));
+            self.owners.extend(known);
+        } else {
+            self.owners.insert((node, after), owner);
+        }
         Ok(owner)
     }
 }
@@ -835,36 +860,66 @@ impl<'b, 'a> Writer<'b, 'a> {
         Ok(false)
     }
 
-    /// Records that the triple is not part of `revision` any more.
-    fn end(&mut self, row: Row, revision: &StoredRevision) -> Result<(), StoreError> {
+    /// Records that the triple is not part of `revision` any more. If it only
+    /// ever existed in this draft, [`Writer::finish_drafts`] has to decide about
+    /// the returned reifier.
+    fn end(
+        &mut self,
+        row: Row,
+        revision: &StoredRevision,
+    ) -> Result<Option<(Row, NodeId)>, StoreError> {
         let (reifier, from, _) = self
             .reifiers(row)?
             .into_iter()
             .find(|(_, _, until)| until.is_none())
             .ok_or(ReadError::Corrupt("history of a triple"))?;
-        if from == revision.id && !self.is_referenced(reifier)? {
-            // It only ever existed in this draft.
-            self.batch.set(reifier, false);
-            let details = self.batch.before.quads_for_pattern(
-                Some(reifier.s),
-                None,
-                None,
-                GraphMatch::Named(row.g),
-            );
-            let details = details
-                .map(|quad| self.batch.before.stored_row(quad))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.batch.before.check()?;
-            for detail in details {
-                self.batch.set(detail, false);
-            }
-            return Ok(());
+        if from == revision.id {
+            return Ok(Some((reifier, revision.id)));
         }
+        self.note_end(reifier, revision.id)?;
+        Ok(None)
+    }
+
+    fn note_end(&mut self, reifier: Row, revision: NodeId) -> Result<(), StoreError> {
         let subject = self.batch.value(reifier.s)?;
-        let until = self.batch.value(revision.id)?;
+        let until = self.batch.value(revision)?;
         let activity = self.activity.clone();
-        self.note(row.g, &subject, vocab::VALID_UNTIL, &until)?;
-        self.note(row.g, &subject, vocab::PROV_INVALIDATED_BY, &activity)
+        self.note(reifier.g, &subject, vocab::VALID_UNTIL, &until)?;
+        self.note(reifier.g, &subject, vocab::PROV_INVALIDATED_BY, &activity)
+    }
+
+    /// Deletes the reifiers of triples that only ever existed in a draft. Those
+    /// that other triples refer to stay and end in the same revision.
+    fn finish_drafts(&mut self, mut drafts: Vec<(Row, NodeId)>) -> Result<(), StoreError> {
+        // One of them may be the only reference to another, so deleting starts
+        // again until nothing changes.
+        loop {
+            let mut kept = Vec::new();
+            for &(reifier, revision) in &drafts {
+                if self.is_referenced(reifier)? {
+                    kept.push((reifier, revision));
+                    continue;
+                }
+                let scope = GraphMatch::Named(reifier.g);
+                let before = &self.batch.before;
+                let details = before
+                    .quads_for_pattern(Some(reifier.s), None, None, scope)
+                    .map(|quad| before.stored_row(quad))
+                    .collect::<Result<Vec<_>, _>>()?;
+                before.check()?;
+                for row in details.into_iter().chain([reifier]) {
+                    self.batch.set(row, false);
+                }
+            }
+            if kept.len() == drafts.len() {
+                break;
+            }
+            drafts = kept;
+        }
+        for (reifier, revision) in drafts {
+            self.note_end(reifier, revision)?;
+        }
+        Ok(())
     }
 
     /// Records that the triple is part of `revision` from now on.

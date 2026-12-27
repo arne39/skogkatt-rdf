@@ -16,14 +16,16 @@
 pub mod config;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State};
 use axum::http::uri::Authority;
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
@@ -36,8 +38,9 @@ use purrdf::{RdfDataset, SerializeGraph, SparqlResult, serialize_dataset};
 use serde::Deserialize;
 use serde_json::json;
 use skogkatt_rdf::service::{Service, ServiceError};
-use skogkatt_rdf::store::{StoreError, Summary, Transaction};
+use skogkatt_rdf::store::{QueryLimits, StoreError, Summary, Transaction};
 use skogkatt_rdf::turtle;
+use tokio::sync::Semaphore;
 
 pub use config::Config;
 
@@ -47,22 +50,35 @@ const BODY_BYTES: usize = 64 << 20;
 struct App {
     service: Arc<Service>,
     graphs: BTreeMap<String, String>,
-    /// `None` if every name is allowed.
-    hosts: Option<Vec<String>>,
-    query_timeout: Duration,
+    /// The configured names. Websites with these names may use the server.
+    hosts: Vec<String>,
+    /// The names of this machine, if only it can reach the server.
+    local_hosts: Vec<String>,
+    query_limits: QueryLimits,
+    /// Limits how many queries run at the same time.
+    queries: Arc<Semaphore>,
 }
 
 /// The endpoints for `service`, as `config` describes them.
 pub fn router(service: Arc<Service>, config: &Config) -> Router {
-    let mut hosts = config.hosts.clone();
+    let mut local_hosts = Vec::new();
     if config.listen.ip().is_loopback() {
-        hosts.extend(["localhost", "127.0.0.1", "[::1]"].map(String::from));
+        local_hosts.extend(["localhost", "127.0.0.1", "[::1]"].map(String::from));
+        // Another loopback address, such as 127.0.0.2.
+        let own = SocketAddr::new(config.listen.ip(), 0).to_string();
+        local_hosts.extend(own.strip_suffix(":0").map(String::from));
     }
+    let cores = std::thread::available_parallelism().map_or(2, usize::from);
     let app = Arc::new(App {
         service,
         graphs: config.graphs.clone(),
-        hosts: (!hosts.is_empty()).then_some(hosts),
-        query_timeout: Duration::from_secs(config.query_timeout_seconds),
+        hosts: config.hosts.clone(),
+        local_hosts,
+        query_limits: QueryLimits {
+            time: Some(Duration::from_secs(config.query_timeout_seconds.get())),
+            cancelled: None,
+        },
+        queries: Arc::new(Semaphore::new((cores / 2).max(2))),
     });
     Router::new()
         .route("/sparql", any(sparql))
@@ -70,6 +86,11 @@ pub fn router(service: Arc<Service>, config: &Config) -> Router {
         .route("/graphs/{name}/object", put(object))
         .route("/publish", post(publish))
         .route("/inference", get(status).post(infer))
+        .fallback(async || Failure(StatusCode::NOT_FOUND, "there is nothing here".to_owned()))
+        .method_not_allowed_fallback(async || {
+            let message = "this endpoint does not support the method".to_owned();
+            Failure(StatusCode::METHOD_NOT_ALLOWED, message)
+        })
         .layer(DefaultBodyLimit::max(BODY_BYTES))
         .layer(middleware::from_fn_with_state(app.clone(), refuse_websites))
         .with_state(app)
@@ -102,7 +123,7 @@ impl From<StoreError> for Failure {
             StoreError::Managed(_) => StatusCode::FORBIDDEN,
             StoreError::NoRevision { .. } => StatusCode::NOT_FOUND,
             StoreError::SharedPart { .. } | StoreError::NothingToPublish(_) => StatusCode::CONFLICT,
-            StoreError::Timeout => StatusCode::SERVICE_UNAVAILABLE,
+            StoreError::Timeout | StoreError::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
             StoreError::Read(_) | StoreError::Format(_) | StoreError::Locked(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -133,20 +154,22 @@ impl From<ProtocolError> for Failure {
     }
 }
 
-impl From<QueryRejection> for Failure {
-    fn from(rejection: QueryRejection) -> Self {
-        Self(rejection.status(), rejection.body_text())
-    }
+macro_rules! from_rejection {
+    ($($rejection:ty),*) => {
+        $(impl From<$rejection> for Failure {
+            fn from(rejection: $rejection) -> Self {
+                Self(rejection.status(), rejection.body_text())
+            }
+        })*
+    };
 }
 
-impl From<JsonRejection> for Failure {
-    fn from(rejection: JsonRejection) -> Self {
-        Self(rejection.status(), rejection.body_text())
-    }
-}
+from_rejection!(BytesRejection, JsonRejection, PathRejection, QueryRejection);
 
 type Parameters<T> = Result<Query<T>, QueryRejection>;
 type Document<T> = Result<Json<T>, JsonRejection>;
+type Name = Result<Path<String>, PathRejection>;
+type Body = Result<Bytes, BytesRejection>;
 type Answer<T = Response> = Result<T, Failure>;
 
 /// Keeps websites in a browser on the same machine from using the server: they
@@ -167,20 +190,42 @@ fn check_origin(app: &App, request: &Request) -> Answer<()> {
     };
     let authority = request.uri().authority().map(Authority::as_str);
     let host = text(header::HOST)?.or(authority).unwrap_or_default();
-    if let Some(hosts) = &app.hosts {
-        let name = host.parse::<Authority>().ok();
-        let name = name.as_ref().map_or("", Authority::host);
-        if !hosts.iter().any(|known| known.eq_ignore_ascii_case(name)) {
-            return refused(format!("this server does not answer for the host {host:?}"));
-        }
+    let is_in = |hosts: &[String], authority: &str| {
+        let authority = authority.parse::<Authority>().ok();
+        let name = authority.as_ref().map_or("", Authority::host);
+        hosts.iter().any(|known| known.eq_ignore_ascii_case(name))
+    };
+    let any_host = app.hosts.is_empty() && app.local_hosts.is_empty();
+    if !any_host && !is_in(&app.hosts, host) && !is_in(&app.local_hosts, host) {
+        return refused(format!("this server does not answer for the host {host:?}"));
     }
-    if let Some(origin) = text(header::ORIGIN)? {
-        let authority = origin.split_once("://").map(|(_, authority)| authority);
-        if !authority.is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
-            return refused("requests from other websites are refused".to_owned());
+    let foreign = match text(header::ORIGIN)? {
+        Some(origin) => {
+            let origin = origin
+                .split_once("://")
+                .map_or("", |(_, authority)| authority);
+            // A proxy may have replaced the host.
+            !origin.eq_ignore_ascii_case(host) && !is_in(&app.hosts, origin)
         }
+        // Browsers send no origin with links and images.
+        None => matches!(
+            text(HeaderName::from_static("sec-fetch-site"))?,
+            Some("cross-site" | "same-site")
+        ),
+    };
+    if foreign {
+        return refused("requests from other websites are refused".to_owned());
     }
     Ok(())
+}
+
+/// Stops the query when the client is gone and the request is dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Runs work that reads or writes the store outside the async threads.
@@ -199,8 +244,9 @@ async fn sparql(
     method: Method,
     headers: HeaderMap,
     RawQuery(parameters): RawQuery,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
+    let body = body?;
     let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
     let request = ProtocolRequest::parse(
         method.as_str(),
@@ -221,16 +267,34 @@ async fn sparql(
         .iter()
         .filter_map(|value| value.to_str().ok())
         .collect();
-    let accept = (!accepts.is_empty()).then(|| accepts.join(","));
+    let mut accept = (!accepts.is_empty()).then(|| accepts.join(","));
+    if kind != ResultKind::Graph {
+        // Many clients ask for the general types.
+        accept = accept.map(|accept| {
+            accept
+                .replace("application/json", "application/sparql-results+json")
+                .replace("application/xml", "application/sparql-results+xml")
+        });
+    }
     let token = negotiate(accept.as_deref(), kind).ok_or_else(not_acceptable)?;
     let media_type = format_media_type(token).ok_or_else(not_acceptable)?;
     let query = request.effective_text()?;
+    let permit = app.queries.clone().acquire_owned().await;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let guard = CancelOnDrop(cancelled.clone());
     let body = blocking(move || {
+        // The next query starts when this one has really ended.
+        let _permit = permit;
+        let limits = QueryLimits {
+            cancelled: Some(Arc::new(move || cancelled.load(Ordering::Relaxed))),
+            ..app.query_limits.clone()
+        };
         let snapshot = app.service.store().snapshot()?;
-        let result = snapshot.query_within(&query, app.query_timeout)?;
+        let result = snapshot.query_within(&query, &limits)?;
         encode(&result, kind, token, media_type)
     })
     .await?;
+    drop(guard);
     Ok(([(header::CONTENT_TYPE, media_type)], body).into_response())
 }
 
@@ -261,6 +325,7 @@ fn encode(
 
 /// Who makes a change, and why.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct By {
     author: String,
     reason: Option<String>,
@@ -303,11 +368,11 @@ struct Changes {
 
 async fn changes(
     State(app): State<Arc<App>>,
-    Path(name): Path<String>,
+    name: Name,
     by: Parameters<By>,
     changes: Document<Changes>,
 ) -> Answer {
-    let (Query(by), Json(changes)) = (by?, changes?);
+    let (Path(name), Query(by), Json(changes)) = (name?, by?, changes?);
     // Parsing before the transaction keeps other writers from waiting.
     let (remove, add) =
         blocking(move || Ok((parse(&changes.remove)?, parse(&changes.add)?))).await?;
@@ -319,19 +384,27 @@ async fn changes(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Object {
     iri: String,
+    author: String,
+    reason: Option<String>,
 }
 
 async fn object(
     State(app): State<Arc<App>>,
-    Path(name): Path<String>,
-    by: Parameters<By>,
+    name: Name,
     object: Parameters<Object>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Answer {
-    let (Query(by), Query(Object { iri })) = (by?, object?);
+    let (Path(name), Query(object), body) = (name?, object?, body?);
+    let Object {
+        iri,
+        author,
+        reason,
+    } = object;
+    let by = By { author, reason };
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use skogkatt_rdf::export;
+use skogkatt_rdf::export::ExportError;
 use skogkatt_rdf::service::{Config, FailureKind, Service, ServiceError, Status, Timing};
 use skogkatt_rdf::store::Store;
 use skogkatt_rdf::turtle;
@@ -290,10 +290,164 @@ fn a_failed_export_is_reported_and_repeated() {
     change(service.store(), PLANT, "ex:p2 a ex:Pump .");
     wait(&service, |status| status.export_error.is_none());
     service.export_now().unwrap();
-    let version = service.store().snapshot().unwrap().version().unwrap();
-    assert_eq!(export::exported_version(&files), Some(version));
+    let text = fs::read_to_string(files.join("urn_g_plant.ttl")).unwrap();
+    assert!(text.contains("p2"));
 
     let dir = tempfile::tempdir().unwrap();
     let service = start(dir.path(), Config::default());
     assert!(matches!(service.export_now(), Err(ServiceError::NoExport)));
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn files_of_another_store_are_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("files");
+    let config = || Config {
+        export: timing(50, 60_000),
+        export_directory: Some(files.clone()),
+        ..Config::default()
+    };
+    let service = start(dir.path(), config());
+    change(service.store(), PLANT, "ex:p1 a ex:Pump .");
+    service.export_now().unwrap();
+    drop(service);
+    let content = || {
+        let entries = fs::read_dir(&files).unwrap().map(|e| e.unwrap().path());
+        let mut content: Vec<_> = entries.map(|p| (p.clone(), fs::read(p).unwrap())).collect();
+        content.sort();
+        content
+    };
+    let before = content();
+
+    // The data directory is lost, and a new store takes its place.
+    fs::rename(dir.path().join("store"), dir.path().join("old")).unwrap();
+    let service = start(dir.path(), config());
+    wait(&service, |status| status.export_error.is_some());
+    let error = service.export_now().unwrap_err();
+    assert!(
+        matches!(error, ServiceError::Export(ExportError::Foreign(_))),
+        "{error}"
+    );
+    // It has the same number of changes as the files.
+    change(service.store(), PLANT, "ex:p2 a ex:Pump .");
+    assert!(service.export_now().is_err());
+    assert_eq!(content(), before);
+    drop(service);
+
+    // A rebuilt store continues the files.
+    fs::remove_dir_all(dir.path().join("store")).unwrap();
+    drop(Store::rebuild(dir.path().join("store"), &files).unwrap());
+    copy(&dir.path().join("store"), &dir.path().join("backup"));
+    let service = start(dir.path(), config());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(service.status().unwrap().export_error, None);
+    assert_eq!(content(), before);
+    change(service.store(), PLANT, "ex:p3 a ex:Pump .");
+    service.export_now().unwrap();
+    drop(service);
+
+    // So does a restored backup, even after the same number of changes.
+    fs::remove_dir_all(dir.path().join("store")).unwrap();
+    fs::rename(dir.path().join("backup"), dir.path().join("store")).unwrap();
+    let service = start(dir.path(), Config::default());
+    change(service.store(), PLANT, "ex:p4 a ex:Pump .");
+    drop(service);
+    let service = start(dir.path(), config());
+    let start = Instant::now();
+    while !fs::read_to_string(files.join("urn_g_plant.ttl"))
+        .unwrap()
+        .contains("p4")
+    {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(service.status().unwrap().export_error, None);
+}
+
+#[test]
+fn a_failure_is_not_repeated_without_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || Config {
+        inference: timing(50, 60_000),
+        ..config(dir.path())
+    };
+    let service = start(dir.path(), config());
+    change(service.store(), PLANT, "ex:p1 a ex:Pump, ex:Person .");
+    let first = wait(&service, |status| status.report.is_some());
+    let first = first.report.unwrap();
+    assert_eq!(
+        first.failure.as_ref().unwrap().kind,
+        FailureKind::Contradiction
+    );
+    drop(service);
+    let service = start(dir.path(), config());
+    std::thread::sleep(Duration::from_millis(500));
+    let status = service.status().unwrap();
+    assert!(status.stale);
+    assert_eq!(status.report.unwrap(), first);
+    drop(service);
+    // Other limits are a reason.
+    let mut changed = config();
+    changed.inference_options.max_rounds = 5;
+    let service = start(dir.path(), changed);
+    wait(&service, |status| status.report.as_ref() != Some(&first));
+}
+
+#[test]
+fn waiting_requests_share_a_computation() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = start(dir.path(), config(dir.path()));
+    let pumps: String = (0..3000).map(|n| format!("ex:p{n} a ex:Pump .")).collect();
+    change(service.store(), PLANT, &pumps);
+    let reports = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    std::thread::scope(|scope| {
+        for _ in 0..12 {
+            scope.spawn(|| {
+                let report = service.infer_now().unwrap().report.unwrap();
+                reports.lock().unwrap().insert(report.finished_at);
+            });
+        }
+    });
+    let count = reports.into_inner().unwrap().len();
+    assert!(count <= 3, "{count} computations");
+}
+
+#[test]
+fn unusual_settings_do_no_harm() {
+    let dir = tempfile::tempdir().unwrap();
+    let forever = Some(Timing {
+        quiet: Duration::MAX,
+        max_wait: Duration::MAX,
+    });
+    let config = Config {
+        inference: forever,
+        export: forever,
+        export_directory: Some(dir.path().join("files")),
+        ..config(dir.path())
+    };
+    let service = start(dir.path(), config);
+    change(service.store(), PLANT, "ex:p1 a ex:Pump .");
+    assert!(!service.infer_now().unwrap().stale);
+    service.export_now().unwrap();
+    drop(service);
+
+    let config = Config {
+        shapes_graphs: vec!["shapes".to_owned()],
+        ..Config::default()
+    };
+    let store = Store::open(dir.path().join("store")).unwrap();
+    assert!(Service::start(store, config).is_err());
 }

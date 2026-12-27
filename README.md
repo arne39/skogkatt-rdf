@@ -60,7 +60,8 @@ let status = service.infer_now()?;
   count as stale.
 - **Turtle files:** The service writes one sorted file per graph. `Store::rebuild`
   creates a new store from them, including the history. Do not edit the files: a
-  rebuild refuses files that differ from the export.
+  rebuild refuses files that differ from the export. An export never overwrites the
+  files of another store, so a lost store does not take its copy with it.
 - **Blank nodes** become IRIs starting with `urn:sk:node:`. They depend on the
   graph and on everything said about the connected blank nodes. If that changes,
   so do the IRIs.
@@ -91,17 +92,19 @@ with other services running. Each run needed two rounds.
 
 ## Cost of writing and querying
 
-25,000 revisioned objects: 225,008 triples, 1,150,040 rows with history, 198 MiB
-on an SSD. Same machine, single runs for writing.
+25,000 revisioned objects: 225,008 triples, 1,150,056 rows with history, 202 MiB
+on an SSD. Same machine, 2026-12-27, single runs for writing.
 
 | Operation | Time |
 | --- | ---: |
-| Load everything as first revisions | 9.8 s |
-| Publish all 25,000 revisions | 2.0 s |
-| Change one value | 1 to 4 ms |
-| Publish one revision | 1.3 ms |
-| Compare two revisions of one object | 1.1 ms |
-| Revert one object | 2.4 ms |
+| Load everything as first revisions | 8.2 s |
+| Publish all 25,000 revisions | 1.7 s |
+| Change one value | 1 to 3 ms |
+| Publish one revision | 0.9 ms |
+| Compare two revisions of one object | 0.4 ms |
+| Revert one object | 1.3 ms |
+| Export all graphs | 6.5 s |
+| Rebuild the store from the files | 14.2 s |
 
 A single change took up to 1 s right after loading, while fjall was still writing
 its tables.
@@ -111,11 +114,20 @@ purrdf's own dataset in memory.
 
 | Query | Store | In memory |
 | --- | ---: | ---: |
-| One object | 0.16 ms | 0.02 ms |
-| One object at an old revision | 1.2 ms | 0.12 ms |
-| One site with a filter, 33 results | 6.0 ms | 0.8 ms |
-| Average over all pumps | 69 ms | 6 ms |
-| Count all triples | 576 ms | 90 ms |
+| One object | 0.15 ms | 0.02 ms |
+| One object at an old revision | 0.9 ms | 0.12 ms |
+| One site with a filter, 33 results | 4.6 ms | 0.4 ms |
+| Average over all pumps | 38 ms | 6 ms |
+| Count all triples | 381 ms | 73 ms |
+
+## Known limits
+
+- OWL-RL does not report literals outside the `rdfs:range` of a property or with a
+  text that their datatype does not allow. It does not treat `1` and `01` as equal.
+  SHACL shapes can check all of that.
+- A time limit for queries does not interrupt a single large step inside purrdf.
+  In a test, sorting 16 million rows ended after 8 instead of 2 seconds.
+- `FROM` in a query [drops reifiers](https://github.com/Blackcat-Informatics/purrdf/issues/2114).
 
 ## License
 

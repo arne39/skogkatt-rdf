@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use axum::http::uri::Authority;
 use serde::Deserialize;
 use skogkatt_rdf::service::{self, Timing};
 use skogkatt_rdf::store::{INFERRED_PREFIX, MANAGED_PREFIX};
@@ -21,6 +23,12 @@ pub enum ConfigError {
     /// A graph has an unsuitable IRI.
     #[error("the graph {0} needs an absolute IRI outside {INFERRED_PREFIX} and {MANAGED_PREFIX}")]
     Graph(String),
+    /// A graph has a name that no URL can contain as one step.
+    #[error("the graph name {0:?} must not be empty or contain a slash")]
+    Name(String),
+    /// An entry of `hosts` is more or less than a name.
+    #[error("{0:?} in hosts is not a plain host name without scheme and port")]
+    Host(String),
 }
 
 /// The content of the configuration file. Relative paths start at the
@@ -34,13 +42,14 @@ pub struct Config {
     /// think twice before opening it to a network.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
-    /// Names under which other machines or a proxy reach the server. On a
-    /// loopback address, `localhost` and the loopback addresses always work.
+    /// Names, without port, under which other machines or a proxy reach the
+    /// server. Websites with these names may use it. On a loopback address,
+    /// `localhost` and the loopback addresses always work.
     #[serde(default)]
     pub hosts: Vec<String>,
     /// After how many seconds a query is stopped.
     #[serde(default = "default_query_timeout")]
-    pub query_timeout_seconds: u64,
+    pub query_timeout_seconds: NonZeroU64,
     /// The name in the URL and the IRI of every graph that can be changed.
     #[serde(default)]
     pub graphs: BTreeMap<String, String>,
@@ -68,7 +77,7 @@ pub struct Inference {
     /// Seconds after which it starts even if changes keep coming.
     pub max_wait_seconds: Option<u64>,
     /// Rounds after which the reasoners give up.
-    pub max_rounds: Option<usize>,
+    pub max_rounds: Option<NonZeroUsize>,
 }
 
 /// The Turtle files.
@@ -87,8 +96,8 @@ fn default_listen() -> SocketAddr {
     ([127, 0, 0, 1], 7878).into()
 }
 
-fn default_query_timeout() -> u64 {
-    60
+fn default_query_timeout() -> NonZeroU64 {
+    const { NonZeroU64::new(60).unwrap() }
 }
 
 fn timing(quiet: Option<u64>, max_wait: Option<u64>) -> Timing {
@@ -121,13 +130,22 @@ impl Config {
         Ok(config)
     }
 
-    /// Checks the graphs.
+    /// Checks the graphs and hosts.
     ///
     /// # Errors
     ///
-    /// Fails if a graph cannot be written.
+    /// Fails if a graph cannot be written or a host can never match.
     pub fn check(&self) -> Result<(), ConfigError> {
+        for host in &self.hosts {
+            let authority = host.parse::<Authority>();
+            if !authority.is_ok_and(|authority| authority.host() == host) {
+                return Err(ConfigError::Host(host.clone()));
+            }
+        }
         for (name, iri) in &self.graphs {
+            if name.is_empty() || name.contains('/') {
+                return Err(ConfigError::Name(name.clone()));
+            }
             let managed = iri.starts_with(INFERRED_PREFIX) || iri.starts_with(MANAGED_PREFIX);
             if managed || purrdf::iri::is_absolute(iri).ok() != Some(true) {
                 return Err(ConfigError::Graph(name.clone()));
@@ -156,7 +174,7 @@ impl Config {
             ..service::Config::default()
         };
         if let Some(rounds) = max_rounds {
-            config.inference_options.max_rounds = rounds;
+            config.inference_options.max_rounds = rounds.get();
         }
         if let Some(export) = &self.export {
             config.export_directory = Some(export.directory.clone());

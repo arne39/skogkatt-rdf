@@ -17,7 +17,7 @@ use crate::turtle::{self, TurtleError};
 /// states are noticed.
 pub const MANIFEST: &str = "manifest.json";
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// Why an export or a rebuild failed.
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +47,12 @@ pub enum ExportError {
     /// The file is not the one that the export wrote.
     #[error("{0} was changed after the export or belongs to another one")]
     Mismatch(PathBuf),
+    /// The files are the copy of a different store, perhaps the only one.
+    #[error(
+        "{0} contains the export of another store; rebuild the store from it, or choose an \
+         empty directory"
+    )]
+    Foreign(PathBuf),
     /// Only a new store can be rebuilt.
     #[error("the store already contains data")]
     NotEmpty,
@@ -55,8 +61,10 @@ pub enum ExportError {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format: u32,
-    /// The version of the data in the store that wrote the files.
-    data_version: u64,
+    /// The name of the store that wrote the files.
+    store: String,
+    /// The name of its state at that time. `None` if it was new.
+    state: Option<String>,
     /// Graph IRI to file.
     graphs: BTreeMap<String, File>,
 }
@@ -73,11 +81,14 @@ struct File {
 ///
 /// # Errors
 ///
-/// Fails if the store cannot be read or a file cannot be written.
+/// Fails if the store cannot be read, if a file cannot be written, or if
+/// `directory` contains the export of another store.
 pub fn write(snapshot: &Snapshot, directory: &Path) -> Result<(), ExportError> {
     fs::create_dir_all(directory).map_err(at(directory))?;
+    let store = snapshot.store_id()?;
     let previous = match read_manifest(directory) {
-        Ok(manifest) => manifest.graphs,
+        Ok(manifest) if manifest.store == store => manifest.graphs,
+        Ok(_) => return Err(ExportError::Foreign(directory.to_owned())),
         // A damaged manifest is replaced.
         Err(ExportError::Manifest(_)) => BTreeMap::new(),
         Err(ExportError::File { error, .. }) if error.kind() == io::ErrorKind::NotFound => {
@@ -95,10 +106,11 @@ pub fn write(snapshot: &Snapshot, directory: &Path) -> Result<(), ExportError> {
             continue;
         }
         let text = format!("# Graph <{iri}>\n{}", turtle::write(&data));
-        let mut name = file_name(&iri, false);
-        if !names.insert(name.to_lowercase()) {
-            name = file_name(&iri, true);
-            names.insert(name.to_lowercase());
+        let mut name = file_name(&iri, 0);
+        let mut attempt = 0;
+        while !names.insert(name.to_lowercase()) {
+            attempt += 1;
+            name = file_name(&iri, attempt);
         }
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         let path = directory.join(&name);
@@ -117,7 +129,8 @@ pub fn write(snapshot: &Snapshot, directory: &Path) -> Result<(), ExportError> {
     }
     let manifest = Manifest {
         format: FORMAT,
-        data_version: snapshot.version()?,
+        store,
+        state: snapshot.state_name()?,
         graphs,
     };
     let mut text = serde_json::to_string_pretty(&manifest).expect("strings and numbers only");
@@ -142,10 +155,9 @@ pub fn write(snapshot: &Snapshot, directory: &Path) -> Result<(), ExportError> {
         .map_err(at(directory))
 }
 
-/// The version of the data that the files in `directory` contain, if any.
-#[must_use]
-pub fn exported_version(directory: &Path) -> Option<u64> {
-    read_manifest(directory).ok().map(|m| m.data_version)
+/// The name of the state that the files in `directory` contain, if any.
+pub(crate) fn exported_state(directory: &Path) -> Option<String> {
+    read_manifest(directory).ok()?.state
 }
 
 impl Store {
@@ -178,7 +190,7 @@ impl Store {
         if snapshot.version()? != 0 || !snapshot.explicit_graphs()?.is_empty() {
             return Err(ExportError::NotEmpty);
         }
-        store.fill(&graphs)?;
+        store.fill(&manifest.store, manifest.state.as_deref(), &graphs)?;
         Ok(store)
     }
 }
@@ -215,8 +227,8 @@ fn is_plain_name(name: &str) -> bool {
     name.ends_with(".ttl") && !name.contains(['/', '\\', ':']) && !name.starts_with('.')
 }
 
-/// A readable file name for a graph.
-fn file_name(iri: &str, unique: bool) -> String {
+/// A readable file name for a graph. Every `attempt` gives another one.
+fn file_name(iri: &str, attempt: usize) -> String {
     const LONGEST: usize = 120;
     let mut name: String = iri
         .chars()
@@ -230,9 +242,12 @@ fn file_name(iri: &str, unique: bool) -> String {
         .collect();
     let long = name.len() > LONGEST;
     name.truncate(LONGEST);
-    if unique || long {
+    if attempt > 0 || long {
         name.push('-');
         name.push_str(&blake3::hash(iri.as_bytes()).to_hex()[..12]);
+    }
+    if attempt > 1 {
+        name.push_str(&format!("-{attempt}"));
     }
     name + ".ttl"
 }

@@ -56,6 +56,15 @@ These triples are in the graph of the data. Revisions and transactions are in
 Publishing adds `pav:version`, `prov:generatedAtTime`, `prov:wasAttributedTo` and
 `prov:wasGeneratedBy` to the revision.
 
+Another triple can have a reifier as its value, for example
+`ex:note1 ex:about <urn:sk:reifier:a3>`. Such a reifier stays when its triple is
+removed, even if the triple was never published. A mention inside a triple term
+does not have this effect. Reifiers and literals are never parts of an object.
+
+Only the store writes `sk:validFrom`, `sk:validUntil`, `sk:revisionNumber`,
+`sk:status` and triples about `urn:sk:reifier:` and `urn:sk:transaction:`. It
+refuses them in your data.
+
 ## Graphs
 
 | Graph | Content | Written by |

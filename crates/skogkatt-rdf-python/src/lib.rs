@@ -1,9 +1,10 @@
 //! The native part of the Python package. `python/skogkatt_rdf/__init__.py`
 //! turns its tuples into objects.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use purrdf::{RdfDataset, RdfTextDirection, SparqlResult, TermBox, TermValue};
 use pyo3::create_exception;
@@ -13,7 +14,9 @@ use pyo3::types::{PyBool, PyString, PyTuple};
 use skogkatt_rdf::export::ExportError;
 use skogkatt_rdf::inference::InferenceOptions;
 use skogkatt_rdf::service::{Config, Service, ServiceError, Timing};
-use skogkatt_rdf::store::{Activity, Snapshot, Statement, Store, StoreError, Transaction};
+use skogkatt_rdf::store::{
+    Activity, QueryLimits, Snapshot, Statement, Store, StoreError, Transaction,
+};
 use skogkatt_rdf::turtle;
 
 create_exception!(
@@ -52,9 +55,10 @@ fn store_error(error: StoreError) -> PyErr {
         | StoreError::NoRevision { .. }
         | StoreError::NothingToPublish(_) => ConflictError::new_err(message),
         StoreError::Timeout => QueryTimeout::new_err(message),
-        StoreError::Read(_) | StoreError::Format(_) | StoreError::Locked(_) => {
-            SkogkattError::new_err(message)
-        }
+        StoreError::Read(_)
+        | StoreError::Format(_)
+        | StoreError::Locked(_)
+        | StoreError::Cancelled => SkogkattError::new_err(message),
     }
 }
 
@@ -72,8 +76,8 @@ fn export_error(error: ExportError) -> PyErr {
     }
 }
 
-fn parse(text: &str) -> PyResult<Arc<RdfDataset>> {
-    turtle::parse(text).map_err(|error| InvalidError::new_err(error.to_string()))
+fn parse(text: &str) -> Result<Arc<RdfDataset>, StoreError> {
+    turtle::parse(text).map_err(|error| StoreError::Invalid(error.to_string()))
 }
 
 /// A term as a tuple: `("iri", iri)`, `("literal", text, datatype, language,
@@ -165,17 +169,17 @@ fn statements<'py>(
         .collect()
 }
 
-/// One step of a transaction, checked as far as possible without the store.
-enum Step {
+/// One step of a transaction. `D` is a Turtle document, first as text.
+enum Step<D> {
     Add(TermValue, TermValue, TermValue),
     Remove(TermValue, TermValue, TermValue),
-    Load(Arc<RdfDataset>),
-    Unload(Arc<RdfDataset>),
-    Replace(Arc<RdfDataset>),
-    ReplaceObject(String, Arc<RdfDataset>),
+    Load(D),
+    Unload(D),
+    Replace(D),
+    ReplaceObject(String, D),
 }
 
-impl<'a, 'py> FromPyObject<'a, 'py> for Step {
+impl<'a, 'py> FromPyObject<'a, 'py> for Step<String> {
     type Error = PyErr;
 
     fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
@@ -185,7 +189,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Step {
             let Term(term) = tuple.get_item(index)?.extract()?;
             Ok(term)
         };
-        let document = |index| parse(tuple.get_item(index)?.cast::<PyString>()?.to_str()?);
+        let document = |index| tuple.get_item(index)?.extract::<String>();
         Ok(match kind.as_str() {
             "add" => Self::Add(term(1)?, term(2)?, term(3)?),
             "remove" => Self::Remove(term(1)?, term(2)?, term(3)?),
@@ -198,7 +202,20 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Step {
     }
 }
 
-impl Step {
+impl Step<String> {
+    fn parse(self) -> Result<Step<Arc<RdfDataset>>, StoreError> {
+        Ok(match self {
+            Self::Add(s, p, o) => Step::Add(s, p, o),
+            Self::Remove(s, p, o) => Step::Remove(s, p, o),
+            Self::Load(text) => Step::Load(parse(&text)?),
+            Self::Unload(text) => Step::Unload(parse(&text)?),
+            Self::Replace(text) => Step::Replace(parse(&text)?),
+            Self::ReplaceObject(object, text) => Step::ReplaceObject(object, parse(&text)?),
+        })
+    }
+}
+
+impl Step<Arc<RdfDataset>> {
     fn apply(&self, transaction: &mut Transaction<'_>, graph: &str) -> Result<(), StoreError> {
         match self {
             Self::Add(s, p, o) => transaction.add(graph, s, p, o),
@@ -247,25 +264,81 @@ fn activity(activity: Activity) -> ActivityTuple {
     )
 }
 
-/// An open store with its background thread. `None` after closing.
+/// An open store with its background thread.
 #[pyclass(frozen)]
-struct NativeStore(Mutex<Option<Arc<Service>>>);
+struct NativeStore {
+    /// `None` after closing. Closing waits until nobody reads this any more.
+    service: RwLock<Option<Service>>,
+    /// The process that opened the store. After a fork, the child has a copy
+    /// without the background thread and must not touch the files.
+    process: u32,
+}
+
+impl Drop for NativeStore {
+    fn drop(&mut self) {
+        let service = self
+            .service
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if self.process != std::process::id() {
+            std::mem::forget(service);
+        } else if service.is_some() {
+            // Waits for a running computation.
+            let mut service = Some(service);
+            Python::try_attach(|py| {
+                let service = service.take();
+                py.detach(move || drop(service));
+            });
+        }
+    }
+}
+
+/// Runs the signal handlers of Python now and then during a query, so that
+/// Ctrl-C works. Returns whether one of them raised an exception.
+fn interrupted(last: &Mutex<Instant>, raised: &Mutex<Option<PyErr>>) -> bool {
+    const INTERVAL: Duration = Duration::from_millis(100);
+    // Another thread that holds the lock is checking already.
+    let Ok(mut last) = last.try_lock() else {
+        return false;
+    };
+    if last.elapsed() < INTERVAL {
+        return false;
+    }
+    *last = Instant::now();
+    match Python::try_attach(|py| py.check_signals()) {
+        Some(Err(error)) => {
+            *raised.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            true
+        }
+        _ => false,
+    }
+}
 
 impl NativeStore {
+    fn check_process(&self) -> PyResult<()> {
+        if self.process == std::process::id() {
+            return Ok(());
+        }
+        Err(SkogkattError::new_err(
+            "the store was opened before this process was forked and only works in the other one",
+        ))
+    }
+
     /// Runs `work` without holding the interpreter.
     fn with<T: Send>(
         &self,
         py: Python<'_>,
         work: impl FnOnce(&Service) -> Result<T, ServiceError> + Send,
     ) -> PyResult<T> {
-        let service = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| SkogkattError::new_err("the store is closed"))?;
-        // The last owner waits for the background thread.
-        py.detach(move || work(&service)).map_err(service_error)
+        self.check_process()?;
+        let result = py.detach(|| {
+            let service = self.service.read().unwrap_or_else(PoisonError::into_inner);
+            service.as_ref().map(work)
+        });
+        result
+            .ok_or_else(|| SkogkattError::new_err("the store is closed"))?
+            .map_err(service_error)
     }
 
     fn read<T: Send>(
@@ -289,7 +362,7 @@ impl NativeStore {
         shapes_graphs: Vec<String>,
         infer_after: Seconds,
         infer_at_latest: f64,
-        max_rounds: usize,
+        max_rounds: NonZeroUsize,
         export_directory: Option<PathBuf>,
         export_after: Seconds,
         export_at_latest: f64,
@@ -299,12 +372,17 @@ impl NativeStore {
             shapes_files,
             shapes_graphs,
             inference: timing(infer_after, infer_at_latest)?,
-            inference_options: InferenceOptions { max_rounds },
+            inference_options: InferenceOptions {
+                max_rounds: max_rounds.get(),
+            },
             export_directory,
             export: timing(export_after, export_at_latest)?,
         };
         py.detach(|| Service::start(Store::open(path)?, config))
-            .map(|service| Self(Mutex::new(Some(Arc::new(service)))))
+            .map(|service| Self {
+                service: RwLock::new(Some(service)),
+                process: std::process::id(),
+            })
             .map_err(service_error)
     }
 
@@ -314,20 +392,29 @@ impl NativeStore {
             .map_err(export_error)
     }
 
-    fn close(&self, py: Python<'_>) {
-        let service = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-        py.detach(move || drop(service));
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_process()?;
+        py.detach(|| {
+            let mut service = self.service.write().unwrap_or_else(PoisonError::into_inner);
+            drop(service.take());
+        });
+        Ok(())
     }
 
     fn change(
         &self,
         py: Python<'_>,
         graph: &str,
-        steps: Vec<Step>,
+        steps: Vec<Step<String>>,
         author: &str,
         reason: Option<&str>,
     ) -> PyResult<(usize, usize)> {
         self.with(py, |service| {
+            // Parsing before the transaction keeps other writers from waiting.
+            let steps = steps
+                .into_iter()
+                .map(Step::parse)
+                .collect::<Result<Vec<_>, _>>()?;
             let mut transaction = service.store().transaction(author, reason)?;
             for step in &steps {
                 step.apply(&mut transaction, graph)?;
@@ -372,12 +459,19 @@ impl NativeStore {
         sparql: &str,
         timeout: Seconds,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let limit = timeout.map(duration).transpose()?;
-        let result = self.read(py, |snapshot| match limit {
-            Some(limit) => snapshot.query_within(sparql, limit),
-            None => snapshot.query(sparql),
-        })?;
-        match result {
+        let raised = Arc::new(Mutex::new(None));
+        let limits = QueryLimits {
+            time: timeout.map(duration).transpose()?,
+            cancelled: Some(Arc::new({
+                let (last, raised) = (Mutex::new(Instant::now()), raised.clone());
+                move || interrupted(&last, &raised)
+            })),
+        };
+        let result = self.read(py, |snapshot| snapshot.query_within(sparql, &limits));
+        if let Some(error) = raised.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            return Err(error);
+        }
+        match result? {
             SparqlResult::Boolean(answer) => Ok(PyBool::new(py, answer).to_owned().into_any()),
             SparqlResult::Graph(graph) => {
                 let text = py.detach(|| turtle::write(&graph));

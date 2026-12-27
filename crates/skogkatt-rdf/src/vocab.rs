@@ -29,6 +29,9 @@ pub(crate) const TRANSACTION_PREFIX: &str = "urn:sk:transaction:";
 pub(crate) const NODE_PREFIX: &str = "urn:sk:node:";
 
 pub(crate) const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+pub(crate) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+pub(crate) const RDF_DIR_LANG_STRING: &str =
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 pub(crate) const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 pub(crate) const RDFS_COMMENT: &str = "http://www.w3.org/2000/01/rdf-schema#comment";
 pub(crate) const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";

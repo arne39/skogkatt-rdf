@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, MutexGuard};
 
 use fjall::{OwnedWriteBatch, PersistMode};
+use purrdf::iri::langtag::validate_xsd_language;
 use purrdf::{DatasetView, GraphMatch, RdfDataset, TermBox, TermId, TermRef, TermValue};
 use purrdf_core::dataset_view::TermGuard;
 
 use super::term::{self, NodeId, StoredTerm};
 use super::{
-    INFERENCE_KEY, INFERRED_PREFIX, REIFIES, ReadError, Snapshot, Store, StoreError, VERSION_KEY,
-    blank,
+    ID_KEY, INFERENCE_KEY, INFERRED_PREFIX, REIFIES, ReadError, STATE_KEY, Snapshot, Store,
+    StoreError, VERSION_KEY, blank,
 };
 use crate::vocab;
 
@@ -47,6 +48,8 @@ pub(super) struct Batch<'a> {
     rows: HashMap<Row, bool>,
     /// Whether the commit changes explicit data.
     explicit: bool,
+    /// The name of the state after the commit, if it already has one.
+    state: Option<String>,
 }
 
 /// One triple in one graph.
@@ -75,7 +78,15 @@ impl<'a> Batch<'a> {
             new_terms: Vec::new(),
             rows: HashMap::new(),
             explicit: true,
+            state: None,
         }
+    }
+
+    /// Makes the store the continuation of the exported store `id`, which had
+    /// the state `state`.
+    pub fn continue_from(&mut self, id: &str, state: Option<&str>) {
+        self.batch.insert(&self.store.keyspaces.meta, ID_KEY, id);
+        self.state = state.map(str::to_owned);
     }
 
     /// Stores what is known about the inferred graphs. The explicit data keeps
@@ -191,10 +202,11 @@ impl<'a> Batch<'a> {
                 }
                 _ => None,
             };
-            let history = match (data.resolve(quad.s), data.resolve(quad.p)) {
-                (TermRef::Iri(s), TermRef::Iri(p)) => is_history(s, p),
-                _ => false,
+            let iri_or_empty = |id| match data.resolve(id) {
+                TermRef::Iri(iri) => iri,
+                _ => "",
             };
+            let history = is_history(iri_or_empty(quad.s), iri_or_empty(quad.p));
             rows.push((Row { s, p, o, g, target }, history));
         }
         Ok(rows)
@@ -248,6 +260,7 @@ impl<'a> Batch<'a> {
             let keys = match target {
                 Some([ts, tp, to]) => vec![
                     (&k.reifier_rtg, key([s, o, g])),
+                    (&k.reifier_grt, key([g, s, o])),
                     (&k.reifier_spotrg, key([ts, tp, to, o, s, g])),
                     (&k.reifier_osptrg, key([to, ts, tp, o, s, g])),
                 ],
@@ -273,6 +286,9 @@ impl<'a> Batch<'a> {
             let version = self.before.version()? + 1;
             self.batch
                 .insert(&k.meta, VERSION_KEY, version.to_be_bytes());
+            let state = self.state.take();
+            let state = state.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+            self.batch.insert(&k.meta, STATE_KEY, state);
         }
         self.batch.commit()?;
         *self.next_id = next_id;
@@ -353,7 +369,7 @@ impl<'a> Batch<'a> {
 
     /// The id of `term`, which is created if necessary.
     pub fn intern(&mut self, term: &TermValue) -> Result<NodeId, StoreError> {
-        check_iri(term)?;
+        check_term(term)?;
         let encoded = term::encode(term, |inner| self.intern(inner).map(Some))?
             .expect("intern always returns an id");
         if let Some(id) = self.new_ids.get(encoded.as_slice()) {
@@ -375,13 +391,69 @@ impl<'a> Batch<'a> {
     }
 }
 
-fn check_iri(term: &TermValue) -> Result<(), StoreError> {
+/// How deep triple terms may be nested. It is less than what
+/// [`crate::turtle::parse`] accepts, so everything stored can be read back.
+const NESTING: usize = 32;
+
+/// Refuses terms that could not be written as Turtle. The parts of a triple
+/// term are checked when they are interned themselves.
+fn check_term(term: &TermValue) -> Result<(), StoreError> {
+    let invalid = |message: String| Err(StoreError::Invalid(message));
     match term {
         TermValue::Iri(iri) if purrdf::iri::is_absolute(iri).ok() != Some(true) => {
-            Err(StoreError::Invalid(format!("not an absolute IRI: {iri}")))
+            invalid(format!("not an absolute IRI: {iri}"))
+        }
+        TermValue::Literal {
+            datatype,
+            language,
+            direction,
+            ..
+        } => {
+            if let Some(language) = language
+                && validate_xsd_language(language).is_err()
+            {
+                return invalid(format!("not a language tag: {language:?}"));
+            }
+            let expected = match (language, direction) {
+                (Some(_), None) => vocab::RDF_LANG_STRING,
+                (Some(_), Some(_)) => vocab::RDF_DIR_LANG_STRING,
+                (None, Some(_)) => return invalid("a text direction needs a language".to_owned()),
+                (None, None)
+                    if datatype == vocab::RDF_LANG_STRING
+                        || datatype == vocab::RDF_DIR_LANG_STRING =>
+                {
+                    return invalid(format!("a literal of the type {datatype} needs a language"));
+                }
+                (None, None) => return Ok(()),
+            };
+            if datatype == expected {
+                Ok(())
+            } else {
+                invalid(format!("a literal with a language has the type {expected}"))
+            }
+        }
+        TermValue::Triple { s, p, .. } => {
+            check_triple(s, p)?;
+            if is_nested_deeper(term, NESTING) {
+                return invalid(format!(
+                    "triples are nested more than {NESTING} levels deep"
+                ));
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
+}
+
+/// Only the object of a triple term can be another one.
+fn is_nested_deeper(mut term: &TermValue, levels: usize) -> bool {
+    for _ in 0..levels {
+        match term {
+            TermValue::Triple { o, .. } => term = o,
+            _ => return false,
+        }
+    }
+    matches!(term, TermValue::Triple { .. })
 }
 
 fn check_triple(s: &TermValue, p: &TermValue) -> Result<(), StoreError> {
@@ -398,5 +470,13 @@ fn check_triple(s: &TermValue, p: &TermValue) -> Result<(), StoreError> {
 
 /// Whether the store writes triples with this subject and predicate itself.
 pub(super) fn is_history(s: &str, p: &str) -> bool {
-    s.starts_with(vocab::REIFIER_PREFIX) || p == vocab::VALID_FROM || p == vocab::VALID_UNTIL
+    s.starts_with(vocab::REIFIER_PREFIX)
+        || s.starts_with(vocab::TRANSACTION_PREFIX)
+        || [
+            vocab::VALID_FROM,
+            vocab::VALID_UNTIL,
+            vocab::REVISION_NUMBER,
+            vocab::STATUS,
+        ]
+        .contains(&p)
 }

@@ -11,7 +11,7 @@ Relative paths start at the directory of the file. Only `data` is required.
 ```toml
 data = "store"
 listen = "127.0.0.1:7878"
-# Names under which a proxy or other machines reach the server.
+# Names, without port, under which a proxy or other machines reach the server.
 hosts = []
 query_timeout_seconds = 60
 
@@ -65,8 +65,17 @@ curl 'http://127.0.0.1:7878/publish?author=http%3A%2F%2Fexample.org%2Farne' \
 `remove` is applied before `add`. Both are Turtle documents. Changes answer with
 the number of added and removed triples, errors with `{"error": "…"}`.
 
+A query that takes too long ends with status 503. A single large step, such as
+sorting millions of rows, is not interrupted, so it can take longer than the limit.
+At most half as many queries run at the same time as the machine has threads; the
+others wait.
+
 ## Security
 
 The server has no login. It believes the author it is told, so it belongs behind
-an application that knows its users. By default it only listens on this machine,
-and it refuses requests that a website in a local browser sends to it.
+an application that knows its users. By default it only listens on this machine.
+
+It refuses requests that a browser sends for a website, unless the name of the
+website is in `hosts`. If the server listens on a network and `hosts` is empty, it
+accepts any host name, and a website can get around this protection. The server
+warns about that when it starts.

@@ -177,3 +177,57 @@ fn two_values_of_a_functional_property_contradict() {
     // Same value, different spelling.
     run(&format!("{ontology} ex:p1 ex:serial 1, 01 ."), RULES).unwrap();
 }
+
+#[test]
+fn contradictions_with_values_from_the_ontology_are_found() {
+    let ontology = "ex:size a owl:FunctionalProperty .
+        ex:Big owl:onProperty ex:size ; owl:hasValue 'L' .
+        ex:Small owl:oneOf ( 'S' 'XS' ) .";
+    for data in [
+        "ex:p1 ex:size 'L', 'M' .",
+        "ex:p1 ex:size 'M', 'L' .",
+        "ex:p1 ex:size 'XS', 'M' .",
+        "ex:p1 ex:size 'X', 'M' .",
+        "ex:p1 a ex:Big ; ex:size 'M' .",
+    ] {
+        let result = run(&format!("{ontology} {data}"), "");
+        let Err(InferenceError::Contradiction { triples, .. }) = result else {
+            panic!("{data}: {result:?}");
+        };
+        assert!(triples.iter().any(|t| t.contains("\"M\"")), "{triples:?}");
+    }
+    let fine = run(&format!("{ontology} ex:p1 a ex:Big ; ex:size 'L' ."), "").unwrap();
+    assert!(!triples(&fine.owl).iter().any(|t| t.contains("\"M\"")));
+}
+
+#[test]
+fn nodes_that_reify_something_are_classified() {
+    let claim = "ex:Claim rdfs:subClassOf ex:Statement . ex:Claim owl:disjointWith ex:Person .
+        ex:c a ex:Claim ; rdf:reifies <<( ex:a ex:b ex:d )>> .";
+    let result = run(claim, "").unwrap();
+    let found = triples(&result.owl);
+    assert!(found.iter().any(|t| t == "c type Statement"), "{found:?}");
+    // What is stated already is not inferred again.
+    assert!(
+        !found
+            .iter()
+            .any(|t| t.starts_with("c ") && t.contains("Claim")),
+        "{found:?}"
+    );
+    let wrong = run(&format!("{claim} ex:c a ex:Person ."), "");
+    assert!(
+        matches!(wrong, Err(InferenceError::Contradiction { .. })),
+        "{wrong:?}"
+    );
+}
+
+#[test]
+fn many_values_of_general_properties_are_fast() {
+    let mut data = String::new();
+    for n in 0..5000 {
+        data += &format!("ex:n{n} rdf:value 'value {n}' ; owl:versionInfo 'version {n}' .\n");
+    }
+    let start = std::time::Instant::now();
+    run(&data, "").unwrap();
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}

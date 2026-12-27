@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from os import PathLike, fspath
 from types import TracebackType
@@ -48,6 +49,24 @@ __all__ = [
 
 _XSD = "http://www.w3.org/2001/XMLSchema#"
 _RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+_INTEGERS = {
+    _XSD + name
+    for name in (
+        "integer",
+        "long",
+        "int",
+        "short",
+        "byte",
+        "nonNegativeInteger",
+        "positiveInteger",
+        "nonPositiveInteger",
+        "negativeInteger",
+        "unsignedLong",
+        "unsignedInt",
+        "unsignedShort",
+        "unsignedByte",
+    )
+}
 
 
 class IRI(str):
@@ -59,21 +78,40 @@ class IRI(str):
         return f"IRI({str.__repr__(self)})"
 
 
-class Namespace(str):
-    """Builds IRIs: `EX = Namespace("http://example.org/"); EX.pump1`."""
+class Namespace:
+    """Builds IRIs: `EX = Namespace("http://example.org/"); EX.pump1`.
 
-    __slots__ = ()
+    `EX["pump-1"]` works for names that Python does not allow.
+    """
+
+    # No other attributes, because they would hide IRIs.
+    __slots__ = ("__iri",)
+    __iri: str
+
+    def __init__(self, iri: str) -> None:
+        self.__iri = str(iri)
 
     def __getattr__(self, name: str) -> IRI:
-        if name.startswith("__"):
+        if name.startswith("__") or name == "_Namespace__iri":
             raise AttributeError(name)
-        return IRI(str(self) + name)
+        return self[name]
 
-    def __getitem__(self, name: Any) -> IRI:
-        """For names that are no Python identifiers or methods of `str`."""
+    def __getitem__(self, name: str) -> IRI:
         if not isinstance(name, str):
             raise TypeError("a name must be a str")
-        return IRI(str(self) + name)
+        return IRI(self.__iri + name)
+
+    def __str__(self) -> str:
+        return self.__iri
+
+    def __repr__(self) -> str:
+        return f"Namespace({self.__iri!r})"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Namespace) and str(self) == str(other)
+
+    def __hash__(self) -> int:
+        return hash(self.__iri)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,11 +135,9 @@ class Literal:
         """The Python value, or the text if there is no matching type."""
         text = self.text
         try:
+            if self.datatype in _INTEGERS:
+                return int(text)
             match self.datatype.removeprefix(_XSD):
-                case "integer" | "int" | "long" | "short" | "byte":
-                    return int(text)
-                case "nonNegativeInteger" | "positiveInteger" | "unsignedInt":
-                    return int(text)
                 case "decimal":
                     return Decimal(text)
                 case "double" | "float":
@@ -109,7 +145,7 @@ class Literal:
                 case "boolean":
                     return {"true": True, "1": True, "false": False, "0": False}[text]
                 case "dateTime":
-                    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    return _time(text)
                 case "date":
                     return date.fromisoformat(text)
         except (ArithmeticError, KeyError, ValueError):
@@ -227,14 +263,19 @@ class Status:
     stale: bool
     running: bool
     report: Report | None
+    inference_error: str | None
     export_error: str | None
 
 
 def _time(text: str) -> datetime:
-    # Python before 3.11 knows neither "Z" nor nanoseconds.
-    text = text.removesuffix("Z")
-    whole, _, fraction = text.partition(".")
-    return datetime.fromisoformat(f"{whole}.{fraction:0<6.6}+00:00")
+    """Reads an `xsd:dateTime`. Python keeps no more than microseconds."""
+    # Python before 3.11 knows neither "Z" nor other lengths of the fraction.
+    parts = re.fullmatch(r"([^.Z+]+?)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?", text)
+    if parts is None:
+        raise ValueError(f"not a dateTime: {text!r}")
+    whole, fraction, zone = parts.groups()
+    zone = "+00:00" if zone == "Z" else zone or ""
+    return datetime.fromisoformat(f"{whole}.{fraction or '':0<6.6}{zone}")
 
 
 def _status(text: str) -> Status:
@@ -307,13 +348,19 @@ def _to_native(value: Value) -> tuple[Any, ...]:
         case float() if math.isinf(value):
             return _typed("INF" if value > 0 else "-INF", "double")
         case float():
-            text = float.__repr__(value)
-            return _typed(text, "double" if "e" in text else "decimal")
+            mantissa, _, exponent = float.__repr__(value).partition("e")
+            if exponent:
+                # As people write it in Turtle: 1e300 instead of 1e+300.
+                return _typed(f"{mantissa}e{int(exponent)}", "double")
+            return _typed(mantissa, "decimal")
         case Decimal():
             if not value.is_finite():
                 raise ValueError(f"xsd:decimal has no {value}")
             return _typed(format(value, "f"), "decimal")
         case datetime():
+            offset = value.utcoffset()
+            if offset is not None and offset % timedelta(minutes=1):
+                raise ValueError("xsd:dateTime has no time zones with seconds")
             return _typed(value.isoformat().replace("+00:00", "Z"), "dateTime")
         case date():
             return _typed(value.isoformat(), "date")
@@ -435,6 +482,9 @@ class Graph:
 class Store:
     """An open store. Only one process can open a directory at a time.
 
+    After a fork, for example by `multiprocessing`, only the process that opened
+    the store can use it.
+
     Inferences are computed after `infer_after` seconds without a change, and at
     the latest `infer_at_latest` seconds after the first one. With
     `infer_after=None` only `infer_now` computes them. The Turtle files in
@@ -455,6 +505,9 @@ class Store:
         export_after: float | None = 30,
         export_at_latest: float = 300,
     ) -> None:
+        for files in (ontology_files, shapes_files, shapes_graphs):
+            if isinstance(files, (str, PathLike)):
+                raise TypeError(f"expected a list, not {files!r}")
         self._native = NativeStore(
             fspath(path),
             [fspath(file) for file in ontology_files],
@@ -476,7 +529,7 @@ class Store:
         NativeStore.rebuild(fspath(path), fspath(export_directory))
 
     def close(self) -> None:
-        """Closes the store. Waits for a running computation."""
+        """Closes the store. Waits until other threads no longer use it."""
         self._native.close()
 
     def __enter__(self) -> Store:
@@ -514,13 +567,14 @@ class Store:
         name = _iri(object)[1]
         return Summary(*self._native.revert(name, number, _iri(author)[1], reason))
 
-    def query(
-        self, sparql: str, *, timeout: float | None = None
-    ) -> list[dict[str, Term]] | bool | str:
+    def query(self, sparql: str, *, timeout: float | None = None) -> Any:
         """Runs a SPARQL query.
 
-        `SELECT` gives a list of solutions without unbound variables, `ASK` a
-        `bool`, `CONSTRUCT` and `DESCRIBE` a Turtle document.
+        `SELECT` gives a `list[dict[str, Term]]` without unbound variables, `ASK`
+        a `bool`, `CONSTRUCT` and `DESCRIBE` a Turtle document.
+
+        The query ends with `QueryTimeout` after `timeout` seconds. A single
+        large step, such as sorting millions of rows, is not interrupted.
         """
         result = self._native.query(sparql, timeout)
         if isinstance(result, (bool, str)):

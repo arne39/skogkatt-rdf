@@ -4,7 +4,7 @@
 //! changes. Every round starts from the explicit data again, so a conclusion
 //! that lost its support disappears.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use purrdf::{
     DatasetView, GraphMatch, QuadIds, RdfDataset, RdfDatasetBuilder, TermId, TermRef, TermValue,
 };
 
-use crate::turtle;
+use crate::{turtle, vocab};
 
 /// Prefix of the IRIs that stand for literals during OWL-RL, followed by the
 /// term index in the source dataset.
@@ -187,22 +187,28 @@ fn owl_conclusions(
 /// [`check_equated_literals`] takes over that part. Literals that belong to the
 /// ontology, such as cardinalities and `owl:hasValue`, stay as they are.
 ///
-/// Reifiers and their annotations are left out. OWL-RL cannot look inside a
-/// triple term, so they would cost time without adding conclusions about data.
+/// The reifiers of the store are left out. OWL-RL cannot look inside a triple
+/// term, so they would cost time without adding conclusions about data. Nodes
+/// that data itself uses as reifiers count like any other node.
 ///
 /// Known gaps: a literal outside the `rdfs:range` of its property is not
-/// reported, and literals with equal values but different spelling (`1`, `01`)
-/// are not treated as the same.
+/// reported, nor is one that its datatype does not allow, such as
+/// `"abc"^^xsd:integer`. Literals with equal values but different spelling
+/// (`1`, `01`) are not treated as the same.
 fn hide_literals(data: &RdfDataset) -> Result<Arc<RdfDataset>, InferenceError> {
     let is_literal = |id| matches!(data.resolve(id), TermRef::Literal { .. });
-    let schema: HashSet<TermId> = data
-        .quads()
-        .filter(|quad| is_literal(quad.o) && is_schema_predicate(data, quad.p))
-        .map(|quad| quad.o)
-        .collect();
+    let schema = schema_literals(data);
     let mut builder = RdfDatasetBuilder::new();
     let mut ids: Vec<Option<TermId>> = vec![None; data.term_count()];
-    for quad in data.quads().filter(|quad| quad.g.is_none()) {
+    let annotations = data.annotation_quads().filter(|quad| {
+        !matches!(data.resolve(quad.s),
+            TermRef::Iri(iri) if iri.starts_with(vocab::REIFIER_PREFIX))
+    });
+    for quad in data
+        .quads()
+        .chain(annotations)
+        .filter(|quad| quad.g.is_none())
+    {
         let mut intern = |id: TermId| -> Result<TermId, InferenceError> {
             if let Some(known) = ids[id.index()] {
                 return Ok(known);
@@ -251,11 +257,56 @@ fn show_literals(triple: &str, source: &RdfDataset) -> String {
     shown + rest
 }
 
-fn is_schema_predicate(data: &RdfDataset, predicate: TermId) -> bool {
-    matches!(data.resolve(predicate), TermRef::Iri(iri)
-        if iri.starts_with("http://www.w3.org/2002/07/owl#")
-            || iri.starts_with("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
-            || iri.starts_with("http://www.w3.org/2001/XMLSchema#"))
+/// The literals that are part of a class or datatype description. OWL-RL has to
+/// see them. Other vocabulary such as `rdf:value` or `owl:versionInfo` can have
+/// as many values as there is data.
+fn schema_literals(data: &RdfDataset) -> HashSet<TermId> {
+    const OWL: &str = "http://www.w3.org/2002/07/owl#";
+    const VALUES: [&str; 8] = [
+        "hasValue",
+        "targetValue",
+        "cardinality",
+        "minCardinality",
+        "maxCardinality",
+        "qualifiedCardinality",
+        "minQualifiedCardinality",
+        "maxQualifiedCardinality",
+    ];
+    let mut found = HashSet::new();
+    for quad in data.quads() {
+        let TermRef::Iri(predicate) = data.resolve(quad.p) else {
+            continue;
+        };
+        if predicate.starts_with("http://www.w3.org/2001/XMLSchema#")
+            || predicate
+                .strip_prefix(OWL)
+                .is_some_and(|name| VALUES.contains(&name))
+        {
+            found.insert(quad.o);
+        }
+    }
+    let rdf = |name| {
+        data.term_id_by_iri(&format!(
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#{name}"
+        ))
+    };
+    let one_of = data.term_id_by_iri(&format!("{OWL}oneOf"));
+    if let (Some(one_of), Some(first), Some(rest)) = (one_of, rdf("first"), rdf("rest")) {
+        let values = |s, p| {
+            data.quads_for_pattern(s, Some(p), None, GraphMatch::Default)
+                .map(|quad| quad.o)
+        };
+        let mut seen = HashSet::new();
+        let mut lists: Vec<TermId> = values(None, one_of).collect();
+        while let Some(list) = lists.pop() {
+            if seen.insert(list) {
+                found.extend(values(Some(list), first));
+                lists.extend(values(Some(list), rest));
+            }
+        }
+    }
+    found.retain(|id| matches!(data.resolve(*id), TermRef::Literal { .. }));
+    found
 }
 
 /// The literal of `source` that a placeholder IRI stands for.
@@ -277,16 +328,20 @@ fn check_equated_literals(closure: &RdfDataset, source: &RdfDataset) -> Result<(
     let Some(same_as) = closure.term_id_by_iri(SAME_AS) else {
         return Ok(());
     };
-    let pairs: Vec<(TermId, TermId)> = closure
+    // Literals of the ontology have no placeholder.
+    let literal = |id| match closure.resolve(id) {
+        TermRef::Literal { .. } => source.term_id_by_value(&closure.term_value(id)),
+        term => placeholder(term),
+    };
+    let pairs: BTreeSet<(TermId, TermId)> = closure
         .quads_for_pattern(None, Some(same_as), None, GraphMatch::Default)
-        .filter(|quad| quad.s < quad.o)
+        .filter(|quad| quad.s != quad.o)
         .filter_map(|quad| {
-            Some((
-                placeholder(closure.resolve(quad.s))?,
-                placeholder(closure.resolve(quad.o))?,
-            ))
+            let (left, right) = (literal(quad.s)?, literal(quad.o)?);
+            Some((left.min(right), left.max(right)))
         })
         .collect();
+    let pairs: Vec<_> = pairs.into_iter().collect();
     check_pairs(source, &pairs, PAIRS_PER_CHECK)
 }
 
@@ -473,5 +528,7 @@ impl<'a> Lookup<'a> {
             .quads_for_pattern(Some(s), Some(p), Some(o), GraphMatch::Default)
             .next()
             .is_some()
+            // purrdf keeps the triples about a reifier apart.
+            || self.to.annotations_of(s).any(|value| value == (p, o))
     }
 }

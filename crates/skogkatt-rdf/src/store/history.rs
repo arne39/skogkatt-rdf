@@ -242,7 +242,9 @@ impl Snapshot {
     /// object in `graph`. `None` if the triple is not there or has no history.
     ///
     /// Other objects can use it as a value to refer to this triple. It stays
-    /// when the triple is removed and then has `sk:validUntil`.
+    /// when the triple is removed and then has `sk:validUntil`. A mention
+    /// inside a triple term does not keep the reifier of a triple that was
+    /// never published.
     ///
     /// # Errors
     ///

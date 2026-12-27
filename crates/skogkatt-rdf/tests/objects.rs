@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use purrdf::{RdfDataset, TermValue};
-use skogkatt_rdf::store::{Store, StoreError, Summary};
+use skogkatt_rdf::store::{QueryLimits, Store, StoreError, Summary};
 use skogkatt_rdf::turtle;
 
 const PREFIXES: &str = "
@@ -234,6 +234,13 @@ fn the_last_published_state_is_available() {
     assert_eq!(state, store.snapshot().unwrap().state(P1, 1).unwrap());
 }
 
+fn within(time: Duration) -> QueryLimits {
+    QueryLimits {
+        time: Some(time),
+        ..QueryLimits::default()
+    }
+}
+
 #[test]
 fn long_queries_are_stopped() {
     let mut text = String::new();
@@ -247,7 +254,7 @@ fn long_queries_are_stopped() {
           FILTER(?x + ?y + ?z + ?w = -1) }";
     let start = std::time::Instant::now();
     let error = snapshot
-        .query_within(slow, Duration::from_millis(200))
+        .query_within(slow, &within(Duration::from_millis(200)))
         .unwrap_err();
     assert!(matches!(error, StoreError::Timeout), "{error}");
     assert!(
@@ -255,6 +262,12 @@ fn long_queries_are_stopped() {
         "{:?}",
         start.elapsed()
     );
-    let quick = snapshot.query_within("ASK { ?s ?p 7 }", Duration::from_secs(60));
+    let cancelled = QueryLimits {
+        cancelled: Some(Arc::new(|| true)),
+        ..QueryLimits::default()
+    };
+    let error = snapshot.query_within(slow, &cancelled).unwrap_err();
+    assert!(matches!(error, StoreError::Cancelled), "{error}");
+    let quick = snapshot.query_within("ASK { ?s ?p 7 }", &within(Duration::from_secs(60)));
     assert!(matches!(quick, Ok(purrdf::SparqlResult::Boolean(true))));
 }
