@@ -1,0 +1,26 @@
+[package]
+name = "skogkatt-rdf-python"
+description = "Python bindings for skogkatt-rdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+# The tests are written in Python.
+test = false
+doc = false
+doctest = false
+
+[dependencies]
+purrdf.workspace = true
+pyo3.workspace = true
+serde_json.workspace = true
+skogkatt-rdf.workspace = true
+
+# Not the workspace lints: the macros of PyO3 contain unsafe code.
+[lints.clippy]
+all = "warn"

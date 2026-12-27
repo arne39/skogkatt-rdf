@@ -93,6 +93,9 @@ pub enum StoreError {
     /// Reading or writing failed.
     #[error(transparent)]
     Read(#[from] ReadError),
+    /// Only one process can open a store at a time.
+    #[error("another process or object has the store in {0} open")]
+    Locked(std::path::PathBuf),
     /// The directory holds a store of another format.
     #[error("unknown store format {0:?}")]
     Format(String),
@@ -178,10 +181,15 @@ impl Store {
     ///
     /// Fails if another process has the store open, or if it is unreadable.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
         let db = Database::builder(path)
             .max_journaling_size(JOURNAL_BYTES)
             .cache_size(CACHE_BYTES)
-            .open()?;
+            .open()
+            .map_err(|error| match error {
+                fjall::Error::Locked => StoreError::Locked(path.to_owned()),
+                error => error.into(),
+            })?;
         let keyspace = |name| {
             db.keyspace(name, || {
                 KeyspaceCreateOptions::default().max_memtable_size(MEMTABLE_BYTES)

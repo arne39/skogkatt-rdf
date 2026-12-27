@@ -4,9 +4,16 @@ An opinionated RDF 1.2 store for Rust and Python: revisions per object,
 automatic OWL-RL and SHACL inference, HTTP endpoints. Built on
 [purrdf](https://github.com/Blackcat-Informatics/purrdf) and fjall.
 
-**Status:** early. The crate `crates/skogkatt-rdf` can store, query and revise
-data and compute inferences. HTTP endpoints, export and the Python package do
-not exist yet.
+**Status:** early. The library, the HTTP server and the Python package work and are
+tested with generated data. Nothing is released yet, and the format on disk may
+still change.
+
+| Part | Where |
+| --- | --- |
+| Rust library | `crates/skogkatt-rdf` |
+| [HTTP server](docs/server.md) | `crates/skogkatt-rdf-server` |
+| [Python package](crates/skogkatt-rdf-python/README.md) | `crates/skogkatt-rdf-python` |
+| [Data model and vocabulary](docs/data-model.md) | `docs` |
 
 ## How it works
 
@@ -20,6 +27,16 @@ tx.commit()?;
 store.publish(&["http://example.org/pump1"], "http://example.org/arne", None)?;
 
 let result = store.snapshot()?.query("SELECT * { ?s ?p ?o }")?;
+
+// Keeps inferences, the report and the Turtle files up to date.
+let service = Service::start(store, Config {
+    shapes_files: vec!["shapes.ttl".into()],
+    inference: Some(Timing::default()),
+    export_directory: Some("files".into()),
+    export: Some(Timing::default()),
+    ..Config::default()
+})?;
+let status = service.infer_now()?;
 ```
 
 - **Revisions:** An object of type `sk:RevisionedObject` has a history. Its first
@@ -34,6 +51,16 @@ let result = store.snapshot()?.query("SELECT * { ?s ?p ?o }")?;
 - **Parts:** Declare `ex:hasPart a sk:PartProperty` in any data graph, and changes
   to the value belong to the revision of the object. A part has exactly one object.
 - **Transactions:** Each one is a `prov:Activity` in the graph `urn:sk:revisions`.
+- **Inference:** A `Service` owns the store. After 30 seconds without a change, and
+  after 5 minutes at the latest, it computes OWL-RL and the SHACL rules from
+  scratch and exchanges both inferred graphs. Ontologies and shapes can be files
+  or graphs. `owl:imports` is not followed.
+- **Violations** never block a change. `Service::status` lists them. If the data
+  contradicts the ontology, it names the triples, and the old inferences stay and
+  count as stale.
+- **Turtle files:** The service writes one sorted file per graph. `Store::rebuild`
+  creates a new store from them, including the history. Do not edit the files: a
+  rebuild refuses files that differ from the export.
 - **Blank nodes** become IRIs starting with `urn:sk:node:`. They depend on the
   graph and on everything said about the connected blank nodes. If that changes,
   so do the IRIs.

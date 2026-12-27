@@ -230,6 +230,13 @@ fn data_survives_reopening() {
 }
 
 #[test]
+fn a_store_can_be_open_only_once() {
+    let (dir, _store) = filled();
+    let second = Store::open(dir.path()).err().unwrap();
+    assert!(matches!(second, StoreError::Locked(_)), "{second}");
+}
+
+#[test]
 fn a_graph_can_be_copied_out_unchanged() {
     let (_dir, store) = filled();
     let snapshot = store.snapshot().unwrap();

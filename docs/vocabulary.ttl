@@ -1,0 +1,69 @@
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix pav: <http://purl.org/pav/> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sk: <https://w3id.org/skogkatt-rdf#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<https://w3id.org/skogkatt-rdf> a owl:Ontology ;
+    rdfs:label "skogkatt-rdf vocabulary"@en ;
+    rdfs:comment "Terms for revisions of objects that neither PROV-O nor PAV offers."@en .
+
+sk:RevisionedObject a rdfs:Class ;
+    rdfs:label "revisioned object"@en ;
+    rdfs:comment "An object whose changes are recorded in revisions. The type has to be stated explicitly; an inferred type has no effect."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:PartProperty a rdfs:Class ;
+    rdfs:subClassOf rdf:Property ;
+    rdfs:label "part property"@en ;
+    rdfs:comment "A property whose value is a part of the subject. Changes to the part belong to the revision of the object. A part has exactly one object."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:Revision a rdfs:Class ;
+    rdfs:subClassOf prov:Entity ;
+    rdfs:label "revision"@en ;
+    rdfs:comment "A version of an object. It collects changes while it is open and is fixed once it is published. prov:specializationOf names the object."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:RevisionStatus a rdfs:Class ;
+    rdfs:label "revision status"@en ;
+    rdfs:comment "Either sk:Open or sk:Published."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:Open a sk:RevisionStatus ;
+    rdfs:label "open"@en ;
+    rdfs:comment "The revision still changes. An object has at most one open revision."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:Published a sk:RevisionStatus ;
+    rdfs:label "published"@en ;
+    rdfs:comment "The revision never changes again."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:revisionNumber a rdf:Property ;
+    rdfs:domain sk:Revision ;
+    rdfs:range xsd:integer ;
+    rdfs:label "revision number"@en ;
+    rdfs:comment "The position of the revision in the history of its object, starting at 1. pav:version is only text and cannot be compared."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:status a rdf:Property ;
+    rdfs:domain sk:Revision ;
+    rdfs:range sk:RevisionStatus ;
+    rdfs:label "status"@en ;
+    rdfs:comment "Whether the revision is open or published."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:validFrom a rdf:Property ;
+    rdfs:range sk:Revision ;
+    rdfs:label "valid from"@en ;
+    rdfs:comment "Used on a reifier: the first revision that contains the triple."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .
+
+sk:validUntil a rdf:Property ;
+    rdfs:range sk:Revision ;
+    rdfs:label "valid until"@en ;
+    rdfs:comment "Used on a reifier: the first revision that no longer contains the triple. Without it, the triple is current. It equals sk:validFrom if a draft took back a triple that others refer to."@en ;
+    rdfs:isDefinedBy <https://w3id.org/skogkatt-rdf> .

@@ -103,7 +103,9 @@ impl From<StoreError> for Failure {
             StoreError::NoRevision { .. } => StatusCode::NOT_FOUND,
             StoreError::SharedPart { .. } | StoreError::NothingToPublish(_) => StatusCode::CONFLICT,
             StoreError::Timeout => StatusCode::SERVICE_UNAVAILABLE,
-            StoreError::Read(_) | StoreError::Format(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            StoreError::Read(_) | StoreError::Format(_) | StoreError::Locked(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         };
         Self(status, error.to_string())
     }

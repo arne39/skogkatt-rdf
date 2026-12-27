@@ -1,2 +1,8 @@
 /target
 /bench-data
+__pycache__/
+*.so
+/dist
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
