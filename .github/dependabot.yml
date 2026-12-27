@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-and-patch:
+        exclude-patterns: ["purrdf*"]
+        update-types: [minor, patch]
+      # purrdf and purrdf-core are pinned to the same version and move together.
+      purrdf:
+        patterns: ["purrdf*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
