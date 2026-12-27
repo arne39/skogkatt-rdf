@@ -83,7 +83,7 @@ build takes about 3 GB of disk space.
 
 ## Cost of one full recomputation
 
-Generated data, purrdf 5.1.3, 16 threads, 2026-12-26, single runs on a machine
+Generated data, purrdf 5.1.3, 16 threads, 2026-12-26 and 27, single runs on a machine
 with other services running. Each run needed two rounds.
 
 | Objects | Rows | Time | Peak memory |
@@ -91,6 +91,7 @@ with other services running. Each run needed two rounds.
 | 10,000 without revisions | 90,008 | 8.3 s | 0.8 GiB |
 | 10,000 with revisions | 300,008 | 15.3 s | 1.5 GiB |
 | 25,000 with revisions | 750,008 | 39.8 s | 3.2 GiB |
+| 100,000 with revisions | 3,000,008 | 207 s | 12.6 GiB |
 
 ## Cost of writing and querying
 
