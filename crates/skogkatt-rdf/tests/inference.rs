@@ -94,7 +94,10 @@ fn a_later_triple_withdraws_a_default() {
 #[test]
 fn a_contradiction_is_reported() {
     let error = run("ex:p1 a ex:Pump, ex:Person .", RULES).unwrap_err();
-    assert!(matches!(error, InferenceError::Contradiction(_)), "{error}");
+    assert!(
+        matches!(error, InferenceError::Contradiction { .. }),
+        "{error}"
+    );
 }
 
 #[test]
@@ -167,7 +170,10 @@ fn a_literal_in_the_ontology_still_matches() {
 fn two_values_of_a_functional_property_contradict() {
     let ontology = "ex:serial a owl:FunctionalProperty .";
     let error = run(&format!("{ontology} ex:p1 ex:serial 1, 2 ."), RULES).unwrap_err();
-    assert!(matches!(error, InferenceError::Contradiction(_)), "{error}");
+    assert!(
+        matches!(error, InferenceError::Contradiction { .. }),
+        "{error}"
+    );
     // Same value, different spelling.
     run(&format!("{ontology} ex:p1 ex:serial 1, 01 ."), RULES).unwrap();
 }

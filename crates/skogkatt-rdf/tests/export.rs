@@ -121,9 +121,9 @@ fn turtle_round_trips() {
         language: None,
         direction: None,
     };
-    let tagged = |direction| TermValue::Literal {
+    let tagged = |direction: Option<RdfTextDirection>| TermValue::Literal {
         lexical_form: "a\"b\\c'".to_owned(),
-        datatype: if direction == None {
+        datatype: if direction.is_none() {
             "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
         } else {
             "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString"

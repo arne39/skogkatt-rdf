@@ -1,0 +1,24 @@
+[package]
+name = "skogkatt-rdf-server"
+description = "HTTP endpoints for a skogkatt-rdf store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+purrdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+skogkatt-rdf.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

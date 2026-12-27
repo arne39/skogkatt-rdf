@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 use purrdf::entail::{EntailError, Materialization, materialize};
 use purrdf::shapes::rules::{RuleOptions, RuleSource, run_rules_with_options};
 use purrdf::shapes::shapes::Shapes;
-use purrdf::{DatasetView, GraphMatch, RdfDataset, RdfDatasetBuilder, TermId, TermRef};
+use purrdf::{
+    DatasetView, GraphMatch, QuadIds, RdfDataset, RdfDatasetBuilder, TermId, TermRef, TermValue,
+};
+
+use crate::turtle;
 
 /// Prefix of the IRIs that stand for literals during OWL-RL, followed by the
 /// term index in the source dataset.
@@ -33,8 +37,14 @@ const TRIVIALLY_REFLEXIVE: [&str; 5] = [
 #[derive(Debug, thiserror::Error)]
 pub enum InferenceError {
     /// The data contradicts the ontology.
-    #[error("contradiction: {0}")]
-    Contradiction(String),
+    #[error("contradiction by the rule {rule}: {}", .triples.join(" . "))]
+    Contradiction {
+        /// The OWL 2 RL rule that found it, such as `cax-dw`.
+        rule: String,
+        /// The triples that cannot all be true, in Turtle syntax. Some of them
+        /// may be inferred.
+        triples: Vec<String>,
+    },
     /// OWL-RL failed for another reason.
     #[error("OWL-RL: {0}")]
     Owl(String),
@@ -138,7 +148,15 @@ fn close(data: &RdfDataset) -> Result<Arc<RdfDataset>, InferenceError> {
     materialize(data, Materialization::OwlRl)
         .map(|(closure, _report)| closure)
         .map_err(|error| match error {
-            EntailError::Inconsistent(_) => InferenceError::Contradiction(error.to_string()),
+            EntailError::Inconsistent(run) => InferenceError::Contradiction {
+                rule: run.witness().rule().as_str().to_owned(),
+                triples: run
+                    .witness()
+                    .premises()
+                    .iter()
+                    .map(|t| show_triple(t.subject(), t.predicate(), t.object()))
+                    .collect(),
+            },
             _ => InferenceError::Owl(error.to_string()),
         })
 }
@@ -148,7 +166,15 @@ fn owl_conclusions(
     data: &RdfDataset,
     known: &RdfDataset,
 ) -> Result<Arc<RdfDataset>, InferenceError> {
-    let closure = close(&*hide_literals(data)?)?;
+    let closure = close(&*hide_literals(data)?).map_err(|error| match error {
+        InferenceError::Contradiction { rule, mut triples } => {
+            for triple in &mut triples {
+                *triple = show_literals(triple, data);
+            }
+            InferenceError::Contradiction { rule, triples }
+        }
+        other => other,
+    })?;
     check_equated_literals(&closure, data)?;
     difference(&closure, &[data, known], Some(data))
 }
@@ -196,6 +222,35 @@ fn hide_literals(data: &RdfDataset) -> Result<Arc<RdfDataset>, InferenceError> {
     builder.freeze().map_err(dataset_error)
 }
 
+fn show_triple(s: &TermValue, p: &TermValue, o: &TermValue) -> String {
+    format!(
+        "{} {} {}",
+        turtle::term(s),
+        turtle::term(p),
+        turtle::term(o)
+    )
+}
+
+/// Replaces the placeholders in a triple in Turtle syntax by their literals.
+fn show_literals(triple: &str, source: &RdfDataset) -> String {
+    let mut shown = String::new();
+    let mut rest = triple;
+    while let Some((before, after)) = rest.split_once(&format!("<{PLACEHOLDER}")) {
+        shown.push_str(before);
+        let Some((index, after)) = after.split_once('>') else {
+            break;
+        };
+        match index.parse().ok().and_then(|i| TermId::from_index(i).ok()) {
+            Some(id) if id.index() < source.term_count() => {
+                shown.push_str(&turtle::term(&source.term_value(id)));
+            }
+            _ => shown.push_str(index),
+        }
+        rest = after;
+    }
+    shown + rest
+}
+
 fn is_schema_predicate(data: &RdfDataset, predicate: TermId) -> bool {
     matches!(data.resolve(predicate), TermRef::Iri(iri)
         if iri.starts_with("http://www.w3.org/2002/07/owl#")
@@ -232,7 +287,15 @@ fn check_equated_literals(closure: &RdfDataset, source: &RdfDataset) -> Result<(
             ))
         })
         .collect();
-    for chunk in pairs.chunks(PAIRS_PER_CHECK) {
+    check_pairs(source, &pairs, PAIRS_PER_CHECK)
+}
+
+fn check_pairs(
+    source: &RdfDataset,
+    pairs: &[(TermId, TermId)],
+    pairs_per_check: usize,
+) -> Result<(), InferenceError> {
+    for chunk in pairs.chunks(pairs_per_check) {
         let mut builder = RdfDatasetBuilder::new();
         let mut iri = |iri: &str| builder.intern_iri(iri).map_err(dataset_error);
         let value = iri("urn:skogkatt:value")?;
@@ -254,9 +317,53 @@ fn check_equated_literals(closure: &RdfDataset, source: &RdfDataset) -> Result<(
                     .map_err(dataset_error)?;
             }
         }
-        close(&*builder.freeze().map_err(dataset_error)?)?;
+        if let Err(error) = close(&*builder.freeze().map_err(dataset_error)?) {
+            return Err(match (error, chunk) {
+                (InferenceError::Contradiction { rule, .. }, [pair]) => {
+                    InferenceError::Contradiction {
+                        rule,
+                        triples: equated_triples(source, *pair),
+                    }
+                }
+                // One of the pairs is to blame.
+                (InferenceError::Contradiction { .. }, _) => {
+                    for pair in chunk {
+                        check_pairs(source, &[*pair], 1)?;
+                    }
+                    InferenceError::Owl("a contradiction could not be located".to_owned())
+                }
+                (error, _) => error,
+            });
+        }
     }
     Ok(())
+}
+
+/// Explains why two literals were made equal: the triples that have them as
+/// values of the same property, or the literals themselves.
+fn equated_triples(source: &RdfDataset, (left, right): (TermId, TermId)) -> Vec<String> {
+    let show = |s, p, o| {
+        show_triple(
+            &source.term_value(s),
+            &source.term_value(p),
+            &source.term_value(o),
+        )
+    };
+    let mut other = source.quads_for_pattern(None, None, Some(right), GraphMatch::Default);
+    let both = other.find(|quad| {
+        source
+            .quads_for_pattern(Some(quad.s), Some(quad.p), Some(left), GraphMatch::Default)
+            .next()
+            .is_some()
+    });
+    match both {
+        Some(QuadIds { s, p, .. }) => vec![show(s, p, left), show(s, p, right)],
+        None => {
+            let same_as = TermValue::Iri(SAME_AS.to_owned());
+            let (left, right) = (source.term_value(left), source.term_value(right));
+            vec![show_triple(&left, &same_as, &right)]
+        }
+    }
 }
 
 fn dataset_error(error: impl std::fmt::Display) -> InferenceError {

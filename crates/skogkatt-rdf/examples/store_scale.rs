@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use purrdf::TermValue;
 use purrdf::sparql::{NativeSparqlEngine, QueryOptions};
+use skogkatt_rdf::export;
 use skogkatt_rdf::store::Store;
 
 mod common;
@@ -81,7 +82,7 @@ fn main() {
     // The system's temporary directory is often in memory.
     let parent = args.next().unwrap_or_else(|| "bench-data".into());
     std::fs::create_dir_all(&parent).expect("the directory is writable");
-    let dir = tempfile::tempdir_in(parent).expect("the directory is writable");
+    let dir = tempfile::tempdir_in(&parent).expect("the directory is writable");
 
     let triples = parse(&data(objects, false));
     println!("objects={objects} triples={}", triples.rdf_row_count());
@@ -145,6 +146,18 @@ fn main() {
         let mut tx = store.transaction(AUTHOR, None).expect("a valid author");
         tx.revert(object, 1).expect("the revision exists");
         assert_eq!(tx.commit().expect("the disk has space").added, 1);
+    });
+
+    let files = tempfile::tempdir_in(&parent).expect("a writable directory");
+    timed("export all graphs", || {
+        export::write(&store.snapshot().expect("readable"), files.path()).expect("writable");
+    });
+    timed("export without changes", || {
+        export::write(&store.snapshot().expect("readable"), files.path()).expect("writable");
+    });
+    let copy = tempfile::tempdir_in(&parent).expect("a writable directory");
+    timed("rebuild", || {
+        Store::rebuild(copy.path(), files.path()).expect("a complete export");
     });
 
     let engine = NativeSparqlEngine::new();

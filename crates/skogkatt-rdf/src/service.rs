@@ -577,7 +577,7 @@ impl From<StoreError> for Unprepared {
 impl From<InferenceError> for Failure {
     fn from(error: InferenceError) -> Self {
         let kind = match error {
-            InferenceError::Contradiction(_) => FailureKind::Contradiction,
+            InferenceError::Contradiction { .. } => FailureKind::Contradiction,
             InferenceError::NoFixpoint(_) => FailureKind::NoFixpoint,
             InferenceError::Shacl(_) => FailureKind::Rules,
             InferenceError::Owl(_) | InferenceError::Dataset(_) => FailureKind::Internal,
